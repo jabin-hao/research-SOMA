@@ -1,3 +1,15 @@
+"""
+================================================================================
+SOMA 端到端模型训练主脚本
+================================================================================
+训练流程：
+  1. 初始化双分支编码器 Encoder（双 ResNet50 + FGE + 冻结 DINOv2）与匹配器 GLAM；
+  2. 使用 AdamW 优化器（GLAM 学习率 lr，Encoder 学习率 0.5*lr）+ AMP 混合精度训练；
+  3. 每个 epoch 读取配对图像及随机仿射真值位移场，联合计算 5 项损失：
+     L = L_warp + 0.5*L_cons + 0.1*L_uni + 0.1*L_delta + 0.1*L_cert；
+  4. 定期保存断点续训权重（backup.pth）与验证集最优权重（best_modelss_ex.pth）。
+================================================================================
+"""
 import os
 import torch
 import torch.nn.functional as F
@@ -18,7 +30,9 @@ from datasets.dataloader import SODataset
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:64"
 torch.backends.cudnn.benchmark = True
 
+
 def evaluate(encoder, matcher, dataloader, device):
+    """在验证集上评估当前模型的平均像素 RMSE。"""
     encoder.eval()
     matcher.eval()
     total_loss = 0
@@ -38,15 +52,20 @@ def evaluate(encoder, matcher, dataloader, device):
             total_loss += loss.item()
     return total_loss / len(dataloader)
 
+
 def sinkhorn_wasserstein(f1, f2):
+    """占位辅助函数（当前简化为 MSE 损失）。"""
     return F.mse_loss(f1, f2)
 
+
 def train(config):
-    wandb.init(project="somatch-v2", config=config,mode="disabled")
+    """SOMA 端到端训练主循环：包含线性 Warmup、AMP 混合精度、多损失联合优化与早停机制。"""
+    wandb.init(project="somatch-v2", config=config, mode="disabled")
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print("Using GPUs:", torch.cuda.device_count())
 
+    # 开启 TF32 与 cuDNN 自动基准调优，加速 4090/A100/L4 矩阵运算
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
@@ -60,6 +79,7 @@ def train(config):
     encoder = torch.nn.DataParallel(Encoder()).to(device)
     matcher = torch.nn.DataParallel(GLAM()).to(device)
 
+    # 匹配器使用基础学习率，编码器使用 0.5 倍学习率以稳定特征提取
     optimizer = torch.optim.AdamW([
         {'params': matcher.parameters(), 'lr': config['lr']},
         {'params': encoder.parameters(), 'lr': config['lr'] * 0.5},
@@ -72,6 +92,7 @@ def train(config):
     base_lrs = [pg['lr'] for pg in optimizer.param_groups]
     warmup_epochs = config.get('warmup_epochs', 0)
 
+    # 若存在历史断点文件，则恢复模型、优化器、调度器及 AMP 缩放器状态
     if os.path.exists(checkpoint_path):
         print(f"Loading checkpoint from {checkpoint_path}...")
         checkpoint = torch.load(checkpoint_path)
@@ -85,13 +106,13 @@ def train(config):
         print(f"Resumed from epoch {start_epoch}")
 
     transform = transforms.Compose([transforms.ToTensor()])
-    train_set = SODataset(root=config['data_root'], split='train', transform=transform, apply_transform=True,dataset_folder=['SEN1-2'])
-    val_set   = SODataset(root=config['data_root'], split='val',   transform=transform, apply_transform=True,dataset_folder=['SEN1-2'])
+    train_set = SODataset(root=config['data_root'], split='train', transform=transform, apply_transform=True, dataset_folder=['SEN1-2'])
+    val_set = SODataset(root=config['data_root'], split='val', transform=transform, apply_transform=True, dataset_folder=['SEN1-2'])
     train_loader = DataLoader(train_set, batch_size=config['batch_size'], shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
-    val_loader   = DataLoader(val_set,   batch_size=config['batch_size'], shuffle=False, num_workers=2, pin_memory=True, drop_last=True)
+    val_loader = DataLoader(val_set, batch_size=config['batch_size'], shuffle=False, num_workers=2, pin_memory=True, drop_last=True)
 
     for epoch in range(start_epoch, config['epochs']):
-        # —— Linear warm-up
+        # 线性学习率预热（Warmup）
         if epoch < warmup_epochs:
             factor = float(epoch + 1) / warmup_epochs
             for base_lr, pg in zip(base_lrs, optimizer.param_groups):
@@ -103,22 +124,22 @@ def train(config):
         total_loss = 0
         progress = tqdm(train_loader, desc=f"Epoch {epoch}")
         for i, batch in enumerate(progress):
-            # t0 = time.time()
-            sar     = batch['sar_transformed'].to(device)
+            sar = batch['sar_transformed'].to(device)
             sar_ori = batch['sar_original'].to(device)
-            opt     = batch['opt_original'].to(device)
-            gt_flow = batch['warp'].to(device).permute(0, 3, 1, 2)
-            
+            opt = batch['opt_original'].to(device)
+            gt_flow = batch['warp'].to(device).permute(0, 3, 1, 2)  # [B, H, W, 2] -> [B, 2, H, W]
 
             optimizer.zero_grad()
 
-            with torch.amp.autocast('cuda'): 
+            # 使用自动混合精度前向传播，降低显存占用
+            with torch.amp.autocast('cuda'):
                 feats_sar_out = encoder(sar, 'sar')
                 feats_opt_out = encoder(opt, 'opt')
 
                 feats_sar = feats_sar_out['sar']
                 feats_opt = feats_opt_out['opt']
-           
+
+                # GLAM 由粗到细预测各级位移场、残差与置信度
                 output = matcher(feats_sar, feats_opt)
                 pred_flow = output['flow_final']
                 cer = output['certainty']
@@ -136,26 +157,27 @@ def train(config):
                 delta_flow_2 = output['flow_2_delta']
                 delta_flow_1 = output['flow_1_delta']
 
+                # 1. 中间尺度（l=8, 4）仿射-光流一致性损失 L_cons
                 tf_loss_8 = flow_loss(pred_flow_8, delta_flow_8)
                 tf_loss_4 = flow_loss(pred_flow_4, delta_flow_4)
                 tf_loss = tf_loss_4['rmse'] + tf_loss_8['rmse']
 
-                dict = flow_loss(pred_flow, gt_flow ,certainty=cer)
+                # 2. 最终位移场损失与置信度监督损失 L_cert
+                dict = flow_loss(pred_flow, gt_flow, certainty=cer)
                 dict1 = rb_loss(flow_1, gt_flow)
                 dict2 = rb_loss(flow_2, gt_flow)
                 dict4 = rb_loss(flow_4, gt_flow)
                 dict8 = rb_loss(flow_8, gt_flow)
 
-                #delta 损失
+                # 3. 多尺度残差监督损失 L_delta（上采样至 512x512 对齐真值残差）
                 delta_flow_8 = F.interpolate(delta_flow_8, size=(512, 512), mode='bilinear', align_corners=False)
                 delta_flow_4 = F.interpolate(delta_flow_4, size=(512, 512), mode='bilinear', align_corners=False)
-               
+
                 delta_supervision_8 = F.l1_loss(delta_flow_8, gt_flow - flow_8)
                 delta_supervision_4 = F.l1_loss(delta_flow_4, gt_flow - flow_4)
                 delta_supervision_2 = F.l1_loss(delta_flow_2, gt_flow - flow_2)
                 delta_supervision_1 = F.l1_loss(delta_flow_1, gt_flow - flow_1)
                 delta_supervision = 0.125 * delta_supervision_8 + 0.25 * delta_supervision_4 + 0.5 * delta_supervision_2 + delta_supervision_1
-
 
                 warp_rmse = dict['rmse']
                 warp_rmse_1 = dict1
@@ -165,11 +187,14 @@ def train(config):
                 scale_loss = 0.125 * warp_rmse_8 + 0.25 * warp_rmse_4 + 0.5 * warp_rmse_2 + 0.75 * warp_rmse_1
                 warp_loss = rb_loss(pred_flow, gt_flow)
 
+                # 4. 分块均匀性损失 L_uni 与置信度损失 L_cert
                 uni_loss_val = uni_loss(pred_flow, gt_flow)
                 certainty_loss = dict['certainty_loss']
 
+                # 5. 论文式 (8) 五项加权总损失
                 loss = warp_loss + 0.5 * tf_loss + 0.1 * uni_loss_val + 0.1 * delta_supervision + 0.1 * certainty_loss
 
+            # AMP 反向传播 + 梯度裁剪防梯度爆炸 + 参数更新
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(list(matcher.parameters()) + list(encoder.parameters()), config.get('grad_clip', 1.0))
@@ -179,10 +204,10 @@ def train(config):
             total_loss += loss.item()
             progress.set_postfix({'warp': f"{warp_rmse.item():.4f}", 'total': f"{loss.item():.4f}"})
             wandb.log({
-                'loss/rmse_8':dict8,
-                'loss/rmse_4':dict4,
-                'loss/rmse_2':dict2,
-                'loss/rmse_1':dict1,
+                'loss/rmse_8': dict8,
+                'loss/rmse_4': dict4,
+                'loss/rmse_2': dict2,
+                'loss/rmse_1': dict1,
                 'loss/rmse': dict['rmse'],
                 'loss/total': loss,
                 'loss/certainty': certainty_loss,
@@ -191,7 +216,6 @@ def train(config):
                 'epoch': epoch,
                 'lr_group0': optimizer.param_groups[0]['lr']
             })
-
 
         avg_train_loss = total_loss / len(train_loader)
         val_loss = evaluate(encoder, matcher, val_loader, device)
@@ -203,8 +227,8 @@ def train(config):
         wandb.log({'val_loss': val_loss})
 
         print(f"Epoch {epoch} | Train Loss: {avg_train_loss:.4f} | Val Loss: {val_loss:.4f}")
-        
 
+        # 每轮结束保存完整断点状态
         torch.save({
             'epoch': epoch,
             'encoder': encoder.module.state_dict(),
@@ -216,6 +240,7 @@ def train(config):
             'patience': patience
         }, checkpoint_path)
 
+        # 若验证集 RMSE 刷新最优记录，则单独保存最佳模型权重
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             patience = 0
@@ -230,6 +255,7 @@ def train(config):
             if patience >= config['early_stop']:
                 print("Early stopping triggered.")
                 break
+
 
 if __name__ == '__main__':
     os.makedirs('checkpoints', exist_ok=True)

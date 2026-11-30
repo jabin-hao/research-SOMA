@@ -1,3 +1,14 @@
+"""
+================================================================================
+SOMA 模型评估与可视化测试脚本
+================================================================================
+工作流程：
+  1. 加载测试集（SODataset），对已对齐图对中的 SAR 图施加随机仿射形变作为待配准输入；
+  2. 通过 Encoder（双 ResNet50 + 冻结 DINOv2 + FGE）提取多尺度特征金字塔；
+  3. 通过 GLAM 匹配器由粗到细预测稠密位移场 pred_flow 与置信度图 certainty；
+  4. 统计平均 RMSE、CMR@1px~5px（误差小于 1~5 像素的图像比例），并保存对齐拼接可视化图与直方图。
+================================================================================
+"""
 import torch
 from torch.utils.data import DataLoader
 from torchvision import transforms
@@ -17,6 +28,7 @@ from torchsummary import summary
 
 @torch.no_grad()
 def test_model(encoder, matcher, dataloader, device):
+    """在测试集上评估 SOMA 的 RMSE 与 CMR@1px~5px 指标，并保存部分样本可视化结果。"""
     encoder.eval()
     matcher.eval()
 
@@ -40,24 +52,28 @@ def test_model(encoder, matcher, dataloader, device):
         sar = batch['sar_transformed'].to(device)
         sar_ori = batch['sar_original'].to(device)
         opt = batch['opt_original'].to(device)
-        gt_flow = batch['warp'].to(device).permute(0, 3, 1, 2)
+        gt_flow = batch['warp'].to(device).permute(0, 3, 1, 2)  # [B, H, W, 2] -> [B, 2, H, W]
 
+        # 1. 提取 SAR 与光学图像的多尺度特征金字塔
         feats_sar = encoder(sar, label='sar')['sar']
         feats_opt = encoder(opt, label='opt')['opt']
+        # 2. GLAM 层次化预测最终位移场与置信度图
         output = matcher(feats_sar, feats_opt)
 
         pred_flow = output['flow_final']
         certainty = output['certainty']
 
+        # 将预测位移场对齐到真值分辨率并计算 batch RMSE
         pred_flow_up = F.interpolate(pred_flow, size=gt_flow.shape[2:], mode='bilinear', align_corners=False)
         rmse_batch = flow_loss(pred_flow_up, gt_flow)['rmse']
         total_rmse += rmse_batch.item()
         num_batches += 1
 
+        # 逐张图像统计 RMSE 及 CMR@1px~5px
         for i in range(sar.size(0)):
-            error_map = torch.norm(pred_flow_up[i] - gt_flow[i], dim=0)  # [H, W]
+            error_map = torch.norm(pred_flow_up[i] - gt_flow[i], dim=0)  # 逐像素误差图 [H, W]
             diff = pred_flow_up[i] - gt_flow[i]
-            error_squared_map = torch.sum(diff**2, dim=0)   # [H, W]
+            error_squared_map = torch.sum(diff**2, dim=0)
             mse = error_squared_map.mean()
             rmse = torch.sqrt(mse)
             image_rmse = rmse.item()
@@ -80,6 +96,7 @@ def test_model(encoder, matcher, dataloader, device):
             total_valid_error += error_map[valid_mask].sum().item()
             all_pixel_errors.append(error_map.view(-1))
 
+            # 每隔 10 张保存一次可视化对比图（真值对齐图 / 预测对齐图 / 置信度图 / 误差热力图）
             if (total_images + i) % 10 == 0:
                 save_visualization_local(
                     warp_image(opt[i].unsqueeze(0), gt_flow[i].unsqueeze(0))[0],
@@ -91,6 +108,7 @@ def test_model(encoder, matcher, dataloader, device):
                 )
         total_images += sar.size(0)
 
+    # 绘制整测试集图像级 RMSE 分布直方图
     plt.figure()
     plt.hist(all_image_rmses, bins=30, color='dodgerblue', edgecolor='black')
     plt.title("Image-wise RMSE Distribution")
@@ -128,6 +146,7 @@ def test_model(encoder, matcher, dataloader, device):
 
 
 def save_visualization_local(sar, warped_sar, certainty, error_map, rmse_value, index, save_dir="vis/samples"):
+    """横向拼接真值图、预测 Warp 图、置信度热力图与像素误差热力图并保存为 PNG。"""
     def to_numpy(img):
         img = img.detach().cpu()
         if img.dim() == 3:
@@ -152,11 +171,12 @@ def save_visualization_local(sar, warped_sar, certainty, error_map, rmse_value, 
     os.makedirs(save_dir, exist_ok=True)
     cv2.imwrite(os.path.join(save_dir, f"sample_{index:03d}.png"), combined)
 
+
 def main(args):
     device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
 
     transform = transforms.Compose([transforms.ToTensor()])
-    test_set = SODataset(root=args.data_root, split='test', transform=transform, apply_transform=True ,dataset_folder=['SEN1-2','WHU-SEN-City','OSdataset'])
+    test_set = SODataset(root=args.data_root, split='test', transform=transform, apply_transform=True, dataset_folder=['SEN1-2', 'WHU-SEN-City', 'OSdataset'])
     test_loader = DataLoader(test_set, batch_size=args.batch_size, shuffle=False, num_workers=4)
 
     encoder = Encoder().to(device)
@@ -172,9 +192,10 @@ def main(args):
 
     test_model(encoder, matcher, test_loader, device)
 
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument('--data_root', type=str, default='sopatch', help='Path to dataset root')
+    parser.add_argument('--data_root', type=str, default='sopatch', help='数据集根目录路径')
     parser.add_argument('--batch_size', type=int, default=2)
     parser.add_argument('--checkpoint', type=str, default='checkpoints/model.pth')
     args = parser.parse_args()
