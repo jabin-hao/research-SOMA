@@ -18,22 +18,59 @@ fi
 
 conda activate "$CONDA_ENV_PATH"
 
+ENV_PY="$CONDA_ENV_PATH/bin/python"
+if [ ! -x "$ENV_PY" ]; then
+    echo "ERROR: Expected python inside $CONDA_ENV_PATH/bin/python" >&2
+    exit 1
+fi
+RESOLVED_PY="$(command -v python)"
+if [[ "$RESOLVED_PY" != "$CONDA_ENV_PATH"* ]]; then
+    echo "ERROR: Active python ($RESOLVED_PY) is outside $CONDA_ENV_PATH" >&2
+    exit 1
+fi
+
 # Install CUDA 12.8 PyTorch (required for Blackwell / sm_120) if not already ready
-if ! python -c "import torch; assert torch.version.cuda and torch.version.cuda.startswith('12.8') and torch.cuda.is_available()" 2>/dev/null; then
-    echo ">>> Installing PyTorch + torchvision (cu128)..."
-    pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+if ! "$ENV_PY" -c "import torch; assert torch.version.cuda and torch.version.cuda.startswith('12.8') and torch.cuda.is_available()" 2>/dev/null; then
+    echo ">>> Installing PyTorch + torchvision (cu128) into $CONDA_ENV_PATH..."
+    "$ENV_PY" -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 else
     echo ">>> PyTorch cu128 already installed and CUDA is available."
 fi
 
-echo ">>> Installing SOMA dependencies..."
-pip install -i https://pypi.tuna.tsinghua.edu.cn/simple \
+echo ">>> Installing SOMA dependencies into $CONDA_ENV_PATH..."
+"$ENV_PY" -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple \
     opencv-python-headless tqdm matplotlib kornia wandb torchsummary
 
-echo ">>> Verifying isolated GPU visibility and Blackwell CUDA computation..."
-python - << 'EOF'
+echo ">>> Verifying strict $BASE isolation, GPU visibility, and Blackwell CUDA computation..."
+"$ENV_PY" - << 'EOF'
 import os
+import sys
 import torch
+
+base_real = os.path.realpath(os.environ["BASE"])
+checks = {
+    "sys.executable": sys.executable,
+    "torch.__file__": torch.__file__,
+    "TORCH_HOME": os.environ["TORCH_HOME"],
+    "CUDA_CACHE_PATH": os.environ["CUDA_CACHE_PATH"],
+    "TORCH_EXTENSIONS_DIR": os.environ["TORCH_EXTENSIONS_DIR"],
+    "TORCHINDUCTOR_CACHE_DIR": os.environ["TORCHINDUCTOR_CACHE_DIR"],
+    "TRITON_CACHE_DIR": os.environ["TRITON_CACHE_DIR"],
+    "CONDA_PKGS_DIRS": os.environ["CONDA_PKGS_DIRS"],
+    "PIP_CACHE_DIR": os.environ["PIP_CACHE_DIR"],
+    "TMPDIR": os.environ["TMPDIR"],
+}
+for name, path in checks.items():
+    real_p = os.path.realpath(path)
+    assert real_p.startswith(base_real + os.sep) or real_p == base_real, f"{name} ({real_p}) escapes {base_real}!"
+    print(f"  {name:24s} = {real_p}")
+
+try:
+    import nvidia
+    nv_paths = [os.path.realpath(p) for p in getattr(nvidia, "__path__", [])]
+    print(f"  {'nvidia_cuda_libs':24s} = {nv_paths}")
+except ImportError:
+    pass
 
 print("CUDA_VISIBLE_DEVICES:", os.environ.get("CUDA_VISIBLE_DEVICES"))
 print("PyTorch:", torch.__version__, "| CUDA:", torch.version.cuda)

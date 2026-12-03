@@ -27,14 +27,33 @@ def parse_args():
 def _configure_env(gpu_id):
     base = os.environ.get("BASE", os.environ.get("SOMA_BASE", "/media/ubuntu/data4t/syx"))
     work = _default_work_dir()
+    torch_home = os.environ.setdefault("TORCH_HOME", os.path.join(work, "torch_hub"))
     os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-    os.environ.setdefault("TORCH_HOME", os.path.join(work, "torch_hub"))
+    os.environ.setdefault("CUDA_CACHE_PATH", os.path.join(torch_home, "cuda_cache"))
+    os.environ.setdefault("TORCH_EXTENSIONS_DIR", os.path.join(torch_home, "torch_extensions"))
+    os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.join(torch_home, "inductor_cache"))
+    os.environ.setdefault("TRITON_CACHE_DIR", os.path.join(torch_home, "triton_cache"))
+    os.environ.setdefault("XDG_CACHE_HOME", os.path.join(base, ".cache"))
     os.environ.setdefault("WANDB_MODE", "disabled")
     os.environ.setdefault("WANDB_DIR", os.path.join(base, ".cache", "wandb"))
     os.environ.setdefault("MPLCONFIGDIR", os.path.join(base, ".cache", "matplotlib"))
-    os.environ.setdefault("TMPDIR", os.path.join(base, "tmp"))
+    tmp_dir = os.path.join(base, "tmp")
+    os.environ.setdefault("TMPDIR", tmp_dir)
+    os.environ.setdefault("TEMP", tmp_dir)
+    os.environ.setdefault("TMP", tmp_dir)
+    os.environ.setdefault("PYTHONNOUSERSITE", "1")
     os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
-    for key in ("TORCH_HOME", "WANDB_DIR", "MPLCONFIGDIR", "TMPDIR"):
+    for key in (
+        "TORCH_HOME",
+        "CUDA_CACHE_PATH",
+        "TORCH_EXTENSIONS_DIR",
+        "TORCHINDUCTOR_CACHE_DIR",
+        "TRITON_CACHE_DIR",
+        "XDG_CACHE_HOME",
+        "WANDB_DIR",
+        "MPLCONFIGDIR",
+        "TMPDIR",
+    ):
         os.makedirs(os.environ[key], exist_ok=True)
 
 
