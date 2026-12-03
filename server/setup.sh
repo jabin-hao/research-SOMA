@@ -47,6 +47,9 @@ fi
 # Install CUDA 12.8 PyTorch (required for Blackwell / sm_120) if not already ready
 if ! "$ENV_PY" -c "import torch; assert torch.version.cuda and torch.version.cuda.startswith('12.8') and torch.cuda.is_available()" 2>/dev/null; then
     echo ">>> Installing PyTorch + torchvision (cu128) into $CONDA_ENV_PATH..."
+    "$ENV_PY" -m pip uninstall -y torch torchvision torchaudio || true
+    "$ENV_PY" -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple \
+        filelock typing-extensions sympy networkx jinja2 fsspec pillow numpy
     PT_OK=0
     for PT_IDX in \
         "https://mirrors.aliyun.com/pytorch-wheels/cu128" \
@@ -55,24 +58,32 @@ if ! "$ENV_PY" -c "import torch; assert torch.version.cuda and torch.version.cud
     do
         echo "    Trying PyTorch cu128 index: $PT_IDX"
         if "$ENV_PY" -m pip install --retries 5 --timeout 60 \
-            torch torchvision \
-            --index-url "$PT_IDX" \
-            --extra-index-url https://pypi.tuna.tsinghua.edu.cn/simple
+            --index-url "$PT_IDX" torch torchvision \
+            && "$ENV_PY" -c "import torch; assert torch.version.cuda and torch.version.cuda.startswith('12.8') and torch.cuda.is_available()"
         then
             PT_OK=1
             break
         fi
     done
     if [ "$PT_OK" -ne 1 ]; then
-        echo "ERROR: Failed to install PyTorch cu128 from all indexes." >&2
+        echo "ERROR: Failed to install working PyTorch cu128 from all indexes." >&2
         exit 1
     fi
 else
     echo ">>> PyTorch cu128 already installed and CUDA is available."
 fi
 
+TORCH_CONSTRAINTS="$TMPDIR/torch_constraint.txt"
+"$ENV_PY" - << 'EOF' > "$TORCH_CONSTRAINTS"
+import torch, torchvision
+print(f"torch=={torch.__version__}")
+print(f"torchvision=={torchvision.__version__}")
+EOF
+echo ">>> Pinning PyTorch versions for remaining installs:"
+cat "$TORCH_CONSTRAINTS"
+
 echo ">>> Installing SOMA dependencies into $CONDA_ENV_PATH..."
-"$ENV_PY" -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple \
+"$ENV_PY" -m pip install -c "$TORCH_CONSTRAINTS" -i https://pypi.tuna.tsinghua.edu.cn/simple \
     opencv-python-headless tqdm matplotlib kornia wandb torchsummary
 
 echo ">>> Verifying strict $BASE isolation, GPU visibility, and Blackwell CUDA computation..."
