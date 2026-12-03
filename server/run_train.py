@@ -1,4 +1,4 @@
-"""Zero-source-edit training launcher for SOMA on an isolated single-GPU server."""
+"""Zero-source-edit training launcher for SOMA on an isolated dual-GPU (0,1) server."""
 import argparse
 import os
 import sys
@@ -12,8 +12,8 @@ def _default_work_dir():
 def parse_args():
     work = _default_work_dir()
     parser = argparse.ArgumentParser(description="Run SOMA training without modifying upstream source files.")
-    parser.add_argument("--gpu", type=str, default=os.environ.get("CUDA_VISIBLE_DEVICES", "1"))
-    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--gpu", type=str, default=os.environ.get("CUDA_VISIBLE_DEVICES", "0,1"))
+    parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--early-stop", type=int, default=15)
@@ -86,6 +86,14 @@ def main():
     args = parse_args()
     _configure_env(args.gpu)
 
+    try:
+        import cv2
+
+        cv2.setNumThreads(0)
+        cv2.ocl.setUseOpenCL(False)
+    except ImportError:
+        pass
+
     repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if sys.path[0] != repo_dir:
         sys.path.insert(0, repo_dir)
@@ -106,8 +114,9 @@ def main():
         "grad_clip": args.grad_clip,
         "warmup_epochs": args.warmup_epochs,
     }
+    gpu_names = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
     print("CUDA_VISIBLE_DEVICES =", os.environ.get("CUDA_VISIBLE_DEVICES"))
-    print("Active GPU count:", torch.cuda.device_count(), "| Name:", torch.cuda.get_device_name(0))
+    print("Active GPU count:", torch.cuda.device_count(), "| Names:", gpu_names)
     print("Training config:", config)
     train.train(config)
 

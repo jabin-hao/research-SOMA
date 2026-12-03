@@ -120,11 +120,13 @@ except ImportError:
 print("CUDA_VISIBLE_DEVICES:", os.environ.get("CUDA_VISIBLE_DEVICES"))
 print("PyTorch:", torch.__version__, "| CUDA:", torch.version.cuda)
 assert torch.cuda.is_available(), "CUDA is not available!"
-assert torch.cuda.device_count() == 1, f"Expected 1 visible GPU, got {torch.cuda.device_count()}"
-print("Visible GPU 0:", torch.cuda.get_device_name(0))
-x = torch.randn(2, 3, 16, 16, device="cuda")
-y = x @ x.transpose(-1, -2)
-print("Blackwell CUDA compute OK:", tuple(y.shape))
+gpu_count = torch.cuda.device_count()
+assert gpu_count >= 1, "No visible CUDA GPUs!"
+for idx in range(gpu_count):
+    print(f"Visible GPU {idx}:", torch.cuda.get_device_name(idx))
+    x = torch.randn(2, 3, 16, 16, device=f"cuda:{idx}")
+    y = x @ x.transpose(-1, -2)
+    print(f"Blackwell CUDA compute OK (cuda:{idx}):", tuple(y.shape))
 EOF
 
 DINO_DIR="$WORK/facebookresearch_dinov2_main"

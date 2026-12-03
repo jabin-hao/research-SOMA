@@ -1,15 +1,15 @@
-# SOMA 本地服务器单卡隔离复现指南
+# SOMA 本地服务器双卡隔离复现指南
 
-本文档汇总了在共享 Linux 服务器（仅限使用 `/media/ubuntu/data4t/syx` 目录、仅使用物理显卡 1）上零源码修改复现 **SOMA**（*Feature Gradient Enhanced Affine-Flow Matching for SAR-Optical Registration*, `arXiv:2511.13168`）的完整流程。
+本文档汇总了在共享 Linux 服务器（仅限使用 `/media/ubuntu/data4t/syx` 目录、默认使用物理双卡 `0,1`）上零源码修改复现 **SOMA**（*Feature Gradient Enhanced Affine-Flow Matching for SAR-Optical Registration*, `arXiv:2511.13168`）的完整流程。
 
 ---
 
 ## 1. 环境与隔离约束
 
 - **目录完全隔离**：Conda 环境、pip 依赖、PyTorch 自带 CUDA/cuDNN/cuBLAS 库、DINOv2/ResNet50 权重、CUDA/Triton/Inductor 编译缓存、日志与临时文件全部限制在 `/media/ubuntu/data4t/syx` 内，不写入 `/home/ubuntu`、`/tmp`、`/home/F` 或系统目录。
-- **单卡严格锁定**：通过 `CUDA_VISIBLE_DEVICES=1` 仅暴露物理 **GPU 1**（NVIDIA RTX PRO 4000 Blackwell，24 GB），PyTorch 内看到 `cuda:0` 即对应物理卡 1，不会占用卡 0。
+- **双卡论文同款配置**：默认设置 `CUDA_VISIBLE_DEVICES=0,1` 与 `batch_size=4`，配合 [train.py](../train.py) 内置 `DataParallel`，在 2× RTX PRO 4000 Blackwell（24 GB × 2）上每卡分摊 2 张图，与原论文（2× RTX 4090，`batch_size=4`）一致。若需切回单卡，只需加参数 `--gpu 1 --batch-size 2`。
 - **Blackwell 架构适配**：RTX PRO 4000 Blackwell（`sm_120`，驱动 CUDA 12.8）使用 `cu128` 版 PyTorch 与 torchvision。
-- **零源码修改**：[run_train.py](run_train.py) 与 [run_test.py](run_test.py) 在内存中兼容 PyTorch 2.6+ 的 `ReduceLROnPlateau` 参数并重定向 [models/encoder.py](../models/encoder.py) 中硬编码的 `/home/F/.../facebookresearch_dinov2_main` 路径，不修改任何原仓库代码。
+- **零源码修改**：[run_train.py](run_train.py) 与 [run_test.py](run_test.py) 在内存中兼容 PyTorch 2.6+ 的 `ReduceLROnPlateau` 参数、关闭 OpenCV 多线程防 `DataLoader` 死锁，并重定向 [models/encoder.py](../models/encoder.py) 中硬编码的 `/home/F/.../facebookresearch_dinov2_main` 路径，不修改任何原仓库代码。
 
 ---
 
@@ -73,37 +73,39 @@ bash server/setup.sh
 `setup.sh` 会依次自动完成：
 1. 加载 [env.sh](env.sh)，将所有环境变量与缓存目录锁定在 `/media/ubuntu/data4t/syx`；
 2. 在 `/media/ubuntu/data4t/syx/conda_envs/soma` 创建 Python 3.11 环境并校验 `python` 路径；
-3. 安装 PyTorch + torchvision (`cu128`) 与 SOMA 依赖，并验证仅可见 1 张卡（GPU 1）及 Blackwell 计算正常；
+3. 安装 PyTorch + torchvision (`cu128`) 与 SOMA 依赖，并验证可见双卡（GPU 0, 1）及 Blackwell 计算正常；
 4. 断言打印 `sys.executable`、`torch.__file__`、`TORCH_HOME`、`CUDA_CACHE_PATH`、`TORCH_EXTENSIONS_DIR`、`TORCHINDUCTOR_CACHE_DIR`、`TRITON_CACHE_DIR`、`CONDA_PKGS_DIRS`、`PIP_CACHE_DIR`、`TMPDIR` 全部位于 `/media/ubuntu/data4t/syx` 内；
 5. 克隆 `facebookresearch/dinov2` 并从国内镜像下载 `dinov2_vitl14_reg4_pretrain.pth`（约 1.13 GB）到 `torch_hub/hub/checkpoints/`；
 6. 若存在本地 `.zip` 且尚未解压则自动解压，最后统计并打印各数据集 `train / val / test` 图像对数。
 
-### 步骤 3：在 `tmux` 中启动后台训练（仅显卡 1）
+### 步骤 3：后台启动双卡训练（`0,1`，与论文一致 `batch_size=4`）
+
+推荐使用 `nohup` 一键放入后台（关掉终端或断网也不会中断）：
 
 ```bash
-tmux new -s soma
 cd /media/ubuntu/data4t/syx/soma_work/research-SOMA
 source server/env.sh
 conda activate "$CONDA_ENV_PATH"
 
-python -u server/run_train.py 2>&1 | tee -a "$WORK/train.log"
+nohup python -u server/run_train.py >> "$WORK/train.log" 2>&1 &
+echo "训练进程 PID: $!"
 ```
 
-> 看到进度条开始推进后，先按 **`Ctrl+B`** 松手再按 **`D`** 即可将 `tmux` 切入后台（断开 SSH 训练继续）。建议立即另开终端运行 `nvidia-smi` 确认：**GPU 0 显存保持空闲，仅 GPU 1 占用约 14–17 GB 显存**。
+> 若习惯用 `tmux`，也可以先 `tmux new -s soma` 后再运行 `python -u server/run_train.py 2>&1 | tee -a "$WORK/train.log"`，按 `Ctrl+B` 松手再按 `D` 切回后台。启动后运行 `nvidia-smi` 确认：**GPU 0 与 GPU 1 均已加载训练进程且显存各占约 14–17 GB**。
 
 ### 步骤 4：训练监控与断点续训
 
-- **查看实时训练日志**：
+- **查看最新实时进度**（`tqdm` 使用 `\r` 刷新，建议用 `tr` 转换后看最新步数）：
   ```bash
-  tail -f /media/ubuntu/data4t/syx/soma_work/train.log
+  tr '\r' '\n' < /media/ubuntu/data4t/syx/soma_work/train.log | tail -n 20
   ```
 - **查看每轮验证集 RMSE**：
   ```bash
   cat /media/ubuntu/data4t/syx/soma_work/research-SOMA/val_loss.txt
   ```
-- **回到 `tmux` 会话**：
+- **停止训练**（仅在需要手动终止时执行）：
   ```bash
-  tmux attach -t soma
+  kill <训练PID>
   ```
 - **断点续训**：训练每轮自动保存 `checkpoints/backup.pth` 与最优权重 `checkpoints/best_modelss_ex.pth`；若意外中断，重新执行步骤 3 同一条命令会自动从上一轮恢复。
 
@@ -126,25 +128,25 @@ python -u server/run_test.py --per-dataset 2>&1 | tee "$WORK/test.log"
 ### 常用启动参数
 
 - `server/run_train.py`：
-  - `--gpu`：默认 `1`
-  - `--batch-size`：默认 `2`（单卡 24 GB 稳跑；原论文双 4090 为总 `batch_size=4`，即每卡 2 张）
+  - `--gpu`：默认 `0,1`（双卡）
+  - `--batch-size`：默认 `4`（与论文一致，双卡均分每卡 2 张；单卡模式请加 `--gpu 1 --batch-size 2`）
   - `--lr`：默认 `5e-5`
   - `--epochs`：默认 `100`
   - `--early-stop`：默认 `15`
   - `--warmup-epochs`：默认 `5`
   - `--data-root`：默认 `/media/ubuntu/data4t/syx/soma_work/sodata`
 - `server/run_test.py`：
-  - `--gpu`：默认 `1`
+  - `--gpu`：默认 `0,1`（[test.py](../test.py) 内部使用 `cuda:0` 单卡评估）
   - `--checkpoint`：默认 `checkpoints/best_modelss_ex.pth`
   - `--batch-size`：默认 `2`
   - `--seed`：默认 `2025`
   - `--per-dataset`：分别评估 `SEN1-2`、`WHU-SEN-City`、`OSdataset` 并输出汇总表
 
-### 训练耗时估算（`SEN1-2` `2,860` 对，`batch_size=2`）
+### 训练耗时估算（`SEN1-2` `2,860` 对，双卡 `batch_size=4`）
 
-- **每轮步数**：训练 `1,430` 步 + 验证 `204` 步
-- **单轮耗时**：RTX PRO 4000 Blackwell 开启 AMP + TF32 后约 **5–9 分钟 / epoch**
-- **总耗时**：早停（通常 40–70 轮）约 **4–9 小时**；若跑满 100 轮约 **8–15 小时**
+- **每轮步数**：训练 `715` 步 + 验证 `102` 步（比单卡 `batch_size=2` 减少一半步数）
+- **单轮耗时**：2× RTX PRO 4000 Blackwell 开启 AMP + TF32 后约 **3–5 分钟 / epoch**
+- **总耗时**：早停（通常 40–70 轮）约 **2.5–5 小时**；若跑满 100 轮约 **5–8 小时**
 
 ---
 

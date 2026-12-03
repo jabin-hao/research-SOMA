@@ -1,4 +1,4 @@
-"""Zero-source-edit evaluation launcher for SOMA on an isolated single-GPU server."""
+"""Zero-source-edit evaluation launcher for SOMA on an isolated dual-GPU (0,1) server."""
 import argparse
 import os
 import random
@@ -14,7 +14,7 @@ def parse_args():
     work = _default_work_dir()
     repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     parser = argparse.ArgumentParser(description="Run SOMA evaluation without modifying upstream source files.")
-    parser.add_argument("--gpu", type=str, default=os.environ.get("CUDA_VISIBLE_DEVICES", "1"))
+    parser.add_argument("--gpu", type=str, default=os.environ.get("CUDA_VISIBLE_DEVICES", "0,1"))
     parser.add_argument("--checkpoint", type=str, default=os.path.join(repo_dir, "checkpoints", "best_modelss_ex.pth"))
     parser.add_argument("--data-root", type=str, default=os.path.join(work, "sodata"))
     parser.add_argument("--dino-dir", type=str, default=os.path.join(work, "facebookresearch_dinov2_main"))
@@ -87,6 +87,14 @@ def _patch_dinov2_loader(dino_dir):
 def main():
     args = parse_args()
     _configure_env(args.gpu)
+
+    try:
+        import cv2
+
+        cv2.setNumThreads(0)
+        cv2.ocl.setUseOpenCL(False)
+    except ImportError:
+        pass
 
     repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if sys.path[0] != repo_dir:

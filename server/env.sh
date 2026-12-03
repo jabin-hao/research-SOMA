@@ -5,8 +5,8 @@ export BASE="${SOMA_BASE:-/media/ubuntu/data4t/syx}"
 export WORK="${SOMA_WORK:-$BASE/soma_work}"
 export CONDA_ENV_PATH="${SOMA_CONDA_ENV:-$BASE/conda_envs/soma}"
 
-# Restrict PyTorch strictly to physical GPU 1 by default
-export CUDA_VISIBLE_DEVICES="${SOMA_GPU_ID:-1}"
+# Use dual GPUs 0,1 by default (override via SOMA_GPU_ID, e.g. export SOMA_GPU_ID=1)
+export CUDA_VISIBLE_DEVICES="${SOMA_GPU_ID:-0,1}"
 
 # Keep all conda, pip, torch, CUDA/Triton/inductor, huggingface, matplotlib, wandb, and temp files under $BASE
 export CONDA_ENVS_DIRS="$BASE/conda_envs"
