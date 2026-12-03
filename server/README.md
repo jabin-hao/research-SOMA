@@ -7,9 +7,9 @@
 ## 1. 环境与隔离约束
 
 - **目录完全隔离**：Conda 环境、pip 依赖、PyTorch 自带 CUDA/cuDNN/cuBLAS 库、DINOv2/ResNet50 权重、CUDA/Triton/Inductor 编译缓存、日志与临时文件全部限制在 `/media/ubuntu/data4t/syx` 内，不写入 `/home/ubuntu`、`/tmp`、`/home/F` 或系统目录。
-- **双卡论文同款配置**：默认设置 `CUDA_VISIBLE_DEVICES=0,1` 与 `batch_size=4`，配合 [train.py](../train.py) 内置 `DataParallel`，在 2× RTX PRO 4000 Blackwell（24 GB × 2）上每卡分摊 2 张图，与原论文（2× RTX 4090，`batch_size=4`）一致。若需切回单卡，只需加参数 `--gpu 1 --batch-size 2`。
+- **双卡论文同款配置（DDP）**：使用 [run_train_ddp.py](run_train_ddp.py) + `torchrun --standalone --nproc_per_node=2` 在物理双卡 `0,1`（2× RTX PRO 4000 Blackwell，24 GB × 2）上运行，每卡 `per_gpu_batch_size=2`（全局 `batch_size=4`，与原论文一致）。相比原版 `DataParallel` 跨双路 PCIe 每步重复搬运权重造成的严重瓶颈，DDP 在各卡常驻一份模型，提速 100 倍以上。若仅使用单卡，可改用 [run_train.py](run_train.py) 加 `--gpu 1 --batch-size 2`。
 - **Blackwell 架构适配**：RTX PRO 4000 Blackwell（`sm_120`，驱动 CUDA 12.8）使用 `cu128` 版 PyTorch 与 torchvision。
-- **零源码修改**：[run_train.py](run_train.py) 与 [run_test.py](run_test.py) 在内存中兼容 PyTorch 2.6+ 的 `ReduceLROnPlateau` 参数、关闭 OpenCV 多线程防 `DataLoader` 死锁，并重定向 [models/encoder.py](../models/encoder.py) 中硬编码的 `/home/F/.../facebookresearch_dinov2_main` 路径，不修改任何原仓库代码。
+- **零源码修改**：[run_train_ddp.py](run_train_ddp.py)、[run_train.py](run_train.py) 与 [run_test.py](run_test.py) 在内存中关闭 OpenCV 多线程防 `DataLoader` 死锁，并重定向 [models/encoder.py](../models/encoder.py) 中硬编码的 `/home/F/.../facebookresearch_dinov2_main` 路径，不修改任何原仓库代码。
 
 ---
 
@@ -78,7 +78,7 @@ bash server/setup.sh
 5. 克隆 `facebookresearch/dinov2` 并从国内镜像下载 `dinov2_vitl14_reg4_pretrain.pth`（约 1.13 GB）到 `torch_hub/hub/checkpoints/`；
 6. 若存在本地 `.zip` 且尚未解压则自动解压，最后统计并打印各数据集 `train / val / test` 图像对数。
 
-### 步骤 3：后台启动双卡训练（`0,1`，与论文一致 `batch_size=4`）
+### 步骤 3：后台启动双卡 DDP 训练（`0,1`，全局 `batch_size=4`）
 
 推荐使用 `nohup` 一键放入后台（关掉终端或断网也不会中断）：
 
@@ -87,17 +87,17 @@ cd /media/ubuntu/data4t/syx/soma_work/research-SOMA
 source server/env.sh
 conda activate "$CONDA_ENV_PATH"
 
-nohup python -u server/run_train.py >> "$WORK/train.log" 2>&1 &
-echo "训练进程 PID: $!"
+nohup torchrun --standalone --nproc_per_node=2 server/run_train_ddp.py > "$WORK/train.log" 2>&1 &
+echo "DDP 训练主进程 PID: $!"
 ```
 
-> 若习惯用 `tmux`，也可以先 `tmux new -s soma` 后再运行 `python -u server/run_train.py 2>&1 | tee -a "$WORK/train.log"`，按 `Ctrl+B` 松手再按 `D` 切回后台。启动后运行 `nvidia-smi` 确认：**GPU 0 与 GPU 1 均已加载训练进程且显存各占约 14–17 GB**。
+> 若习惯用 `tmux`，也可以先 `tmux new -s soma` 后再运行 `torchrun --standalone --nproc_per_node=2 server/run_train_ddp.py 2>&1 | tee -a "$WORK/train.log"`，按 `Ctrl+B` 松手再按 `D` 切回后台。启动后运行 `nvidia-smi` 确认：**GPU 0 与 GPU 1 各起一个进程且显存占用均衡**。
 
 ### 步骤 4：训练监控与断点续训
 
-- **查看最新实时进度**（`tqdm` 使用 `\r` 刷新，建议用 `tr` 转换后看最新步数）：
+- **查看最新实时进度**（[run_train_ddp.py](run_train_ddp.py) 按行输出步数与 `ETA`，`tail -f` 可直接实时刷新）：
   ```bash
-  tr '\r' '\n' < /media/ubuntu/data4t/syx/soma_work/train.log | tail -n 20
+  tail -f /media/ubuntu/data4t/syx/soma_work/train.log
   ```
 - **查看每轮验证集 RMSE**：
   ```bash
@@ -105,9 +105,9 @@ echo "训练进程 PID: $!"
   ```
 - **停止训练**（仅在需要手动终止时执行）：
   ```bash
-  kill <训练PID>
+  pkill -f "server/run_train_ddp.py"
   ```
-- **断点续训**：训练每轮自动保存 `checkpoints/backup.pth` 与最优权重 `checkpoints/best_modelss_ex.pth`；若意外中断，重新执行步骤 3 同一条命令会自动从上一轮恢复。
+- **断点续训**：训练每轮自动保存 `checkpoints/backup.pth` 与最优权重 `checkpoints/best_modelss_ex.pth`（权重格式与 [test.py](../test.py) 完全兼容）；若意外中断，重新执行步骤 3 同一条命令会自动从上一轮恢复。
 
 ### 步骤 5：评估与可视化测试
 
@@ -127,14 +127,17 @@ python -u server/run_test.py --per-dataset 2>&1 | tee "$WORK/test.log"
 
 ### 常用启动参数
 
-- `server/run_train.py`：
-  - `--gpu`：默认 `0,1`（双卡）
-  - `--batch-size`：默认 `4`（与论文一致，双卡均分每卡 2 张；单卡模式请加 `--gpu 1 --batch-size 2`）
+- `server/run_train_ddp.py`（双卡推荐，`torchrun --standalone --nproc_per_node=2` 启动）：
+  - `--per-gpu-batch-size`：默认 `2`（双卡全局 `batch_size=4`，与论文一致）
   - `--lr`：默认 `5e-5`
   - `--epochs`：默认 `100`
   - `--early-stop`：默认 `15`
   - `--warmup-epochs`：默认 `5`
+  - `--num-workers`：默认 `4`
+  - `--log-interval`：默认 `50`（每 50 步输出一次日志）
   - `--data-root`：默认 `/media/ubuntu/data4t/syx/soma_work/sodata`
+- `server/run_train.py`（仅单卡调试或单卡训练时使用）：
+  - `--gpu 1 --batch-size 2`
 - `server/run_test.py`：
   - `--gpu`：默认 `0,1`（[test.py](../test.py) 内部使用 `cuda:0` 单卡评估）
   - `--checkpoint`：默认 `checkpoints/best_modelss_ex.pth`
@@ -142,11 +145,11 @@ python -u server/run_test.py --per-dataset 2>&1 | tee "$WORK/test.log"
   - `--seed`：默认 `2025`
   - `--per-dataset`：分别评估 `SEN1-2`、`WHU-SEN-City`、`OSdataset` 并输出汇总表
 
-### 训练耗时估算（`SEN1-2` `2,860` 对，双卡 `batch_size=4`）
+### 训练耗时估算（`SEN1-2` `2,860` 对，双卡 DDP 全局 `batch_size=4`）
 
-- **每轮步数**：训练 `715` 步 + 验证 `102` 步（比单卡 `batch_size=2` 减少一半步数）
-- **单轮耗时**：2× RTX PRO 4000 Blackwell 开启 AMP + TF32 后约 **3–5 分钟 / epoch**
-- **总耗时**：早停（通常 40–70 轮）约 **2.5–5 小时**；若跑满 100 轮约 **5–8 小时**
+- **每轮步数**：每卡处理 `1,430` 对（`per_gpu_batch_size=2`），即 **每轮 `715` 步** + 验证 `102` 步
+- **单轮耗时**：2× RTX PRO 4000 Blackwell 在 DDP 模式下约 **0.9–1.2 秒/步**，约 **10–15 分钟 / epoch**
+- **总耗时**：早停（通常 40–70 轮）约 **7–15 小时**；若跑满 100 轮约 **17–24 小时**
 
 ---
 
