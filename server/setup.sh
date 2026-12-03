@@ -26,9 +26,9 @@ else
     echo ">>> PyTorch cu128 already installed and CUDA is available."
 fi
 
-echo ">>> Installing SOMA and ModelScope dependencies..."
+echo ">>> Installing SOMA dependencies..."
 pip install -i https://pypi.tuna.tsinghua.edu.cn/simple \
-    opencv-python-headless tqdm matplotlib kornia wandb torchsummary modelscope
+    opencv-python-headless tqdm matplotlib kornia wandb torchsummary
 
 echo ">>> Verifying isolated GPU visibility and Blackwell CUDA computation..."
 python - << 'EOF'
@@ -92,61 +92,54 @@ else
     echo ">>> DINOv2 weights already cached at $DINO_CKPT"
 fi
 
-if [ -n "${MODELSCOPE_TOKEN:-}" ]; then
-    echo ">>> Logging into ModelScope using MODELSCOPE_TOKEN..."
-    modelscope login --token "$MODELSCOPE_TOKEN"
-fi
-
 mkdir -p "$WORK/sopatch_zips" "$WORK/sodata"
 
-echo ">>> Downloading and extracting SOPatch datasets from ModelScope (EmotionalBug/soma-data)..."
+echo ">>> Checking and extracting manually uploaded SOPatch datasets..."
 python - << 'EOF'
 import os
-import shutil
 import zipfile
-from modelscope.hub.snapshot_download import dataset_snapshot_download
 
 work = os.environ["WORK"]
 zip_dir = os.path.join(work, "sopatch_zips")
 data_dir = os.path.join(work, "sodata")
 zips = ["SEN1-2.zip", "OSdataset.zip", "WHU-SEN-City.zip"]
 
-missing_zips = [z for z in zips if not os.path.isfile(os.path.join(zip_dir, z))]
-if missing_zips:
-    print(f"Downloading missing archives: {missing_zips}")
-    dl_dir = dataset_snapshot_download(
-        "EmotionalBug/soma-data",
-        allow_file_pattern=missing_zips,
-        local_dir=zip_dir,
-    )
-    for z in missing_zips:
-        dst = os.path.join(zip_dir, z)
-        if not os.path.isfile(dst):
-            for root, _, files in os.walk(dl_dir):
-                if z in files:
-                    shutil.move(os.path.join(root, z), dst)
-                    break
-        assert os.path.isfile(dst), f"Archive not found after download: {dst}"
-else:
-    print("All SOPatch zip archives already cached.")
-
+missing = []
 for z in zips:
     ds = os.path.splitext(z)[0]
     sar_train = os.path.join(data_dir, ds, "train", "sar")
     if os.path.isdir(sar_train) and os.listdir(sar_train):
-        print(f"Skipping extraction for {ds} (already extracted)")
+        print(f"Dataset ready: {ds} ({sar_train})")
         continue
+
     zp = os.path.join(zip_dir, z)
-    print(f"Extracting {zp} -> {data_dir} ...")
-    with zipfile.ZipFile(zp, "r") as zf:
-        zf.extractall(data_dir)
+    if not os.path.isfile(zp):
+        alt_zp = os.path.join(data_dir, z)
+        if os.path.isfile(alt_zp):
+            zp = alt_zp
+
+    if os.path.isfile(zp):
+        print(f"Extracting {zp} -> {data_dir} ...")
+        with zipfile.ZipFile(zp, "r") as zf:
+            zf.extractall(data_dir)
+    else:
+        missing.append(ds)
 
 print("SOPatch dataset pair counts:")
 for ds in ["SEN1-2", "OSdataset", "WHU-SEN-City"]:
+    ds_root = os.path.join(data_dir, ds)
+    if not os.path.isdir(ds_root):
+        print(f"  {ds:14s}: NOT FOUND")
+        continue
     for sp in ["train", "val", "test"]:
-        p = os.path.join(data_dir, ds, sp, "sar")
+        p = os.path.join(ds_root, sp, "sar")
         if os.path.isdir(p):
             print(f"  {ds:14s} {sp:5s}: {len(os.listdir(p))} pairs")
+
+if missing:
+    print("\nMissing datasets:", ", ".join(missing))
+    print(f"Please upload <dataset>.zip to {zip_dir}/ (then re-run 'bash server/setup.sh')")
+    print(f"or upload extracted <dataset>/ folders directly to {data_dir}/")
 EOF
 
 echo ">>> Setup complete!"
