@@ -9,9 +9,24 @@ CONDA_BASE="$(conda info --base)"
 # shellcheck source=/dev/null
 source "$CONDA_BASE/etc/profile.d/conda.sh"
 
-if [ ! -d "$CONDA_ENV_PATH" ]; then
+if [ ! -x "$CONDA_ENV_PATH/bin/python" ]; then
+    if [ -d "$CONDA_ENV_PATH" ]; then
+        echo ">>> Removing incomplete conda environment at $CONDA_ENV_PATH..."
+        rm -rf "$CONDA_ENV_PATH"
+    fi
     echo ">>> Creating conda environment at $CONDA_ENV_PATH (python=3.11)..."
-    conda create -p "$CONDA_ENV_PATH" python=3.11 -y
+    if ! conda create -p "$CONDA_ENV_PATH" python=3.11 -y \
+        --override-channels \
+        -c https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/main \
+        -c https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/r
+    then
+        echo ">>> Tsinghua conda mirror failed, trying BFSU mirror..."
+        rm -rf "$CONDA_ENV_PATH"
+        conda create -p "$CONDA_ENV_PATH" python=3.11 -y \
+            --override-channels \
+            -c https://mirrors.bfsu.edu.cn/anaconda/pkgs/main \
+            -c https://mirrors.bfsu.edu.cn/anaconda/pkgs/r
+    fi
 else
     echo ">>> Reusing existing conda environment at $CONDA_ENV_PATH"
 fi
@@ -32,7 +47,26 @@ fi
 # Install CUDA 12.8 PyTorch (required for Blackwell / sm_120) if not already ready
 if ! "$ENV_PY" -c "import torch; assert torch.version.cuda and torch.version.cuda.startswith('12.8') and torch.cuda.is_available()" 2>/dev/null; then
     echo ">>> Installing PyTorch + torchvision (cu128) into $CONDA_ENV_PATH..."
-    "$ENV_PY" -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+    PT_OK=0
+    for PT_IDX in \
+        "https://mirrors.aliyun.com/pytorch-wheels/cu128" \
+        "https://mirror.nju.edu.cn/pytorch/whl/cu128" \
+        "https://download.pytorch.org/whl/cu128"
+    do
+        echo "    Trying PyTorch cu128 index: $PT_IDX"
+        if "$ENV_PY" -m pip install --retries 5 --timeout 60 \
+            torch torchvision \
+            --index-url "$PT_IDX" \
+            --extra-index-url https://pypi.tuna.tsinghua.edu.cn/simple
+        then
+            PT_OK=1
+            break
+        fi
+    done
+    if [ "$PT_OK" -ne 1 ]; then
+        echo "ERROR: Failed to install PyTorch cu128 from all indexes." >&2
+        exit 1
+    fi
 else
     echo ">>> PyTorch cu128 already installed and CUDA is available."
 fi
@@ -85,9 +119,23 @@ EOF
 DINO_DIR="$WORK/facebookresearch_dinov2_main"
 if [ ! -f "$DINO_DIR/hubconf.py" ]; then
     echo ">>> Cloning facebookresearch/dinov2 into $DINO_DIR..."
-    if ! git clone --depth 1 https://github.com/facebookresearch/dinov2.git "$DINO_DIR"; then
+    DINO_OK=0
+    for DINO_URL in \
+        "https://ghfast.top/https://github.com/facebookresearch/dinov2.git" \
+        "https://gh-proxy.com/https://github.com/facebookresearch/dinov2.git" \
+        "https://github.com/facebookresearch/dinov2.git"
+    do
         rm -rf "$DINO_DIR"
-        git clone --depth 1 https://ghfast.top/https://github.com/facebookresearch/dinov2.git "$DINO_DIR"
+        echo "    Trying $DINO_URL"
+        if git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=15 clone --depth 1 "$DINO_URL" "$DINO_DIR"; then
+            DINO_OK=1
+            break
+        fi
+    done
+    if [ "$DINO_OK" -ne 1 ]; then
+        rm -rf "$DINO_DIR"
+        echo "ERROR: Failed to clone facebookresearch/dinov2 from all mirrors." >&2
+        exit 1
     fi
 else
     echo ">>> DINOv2 repository already present at $DINO_DIR"

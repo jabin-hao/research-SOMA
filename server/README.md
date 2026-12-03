@@ -59,6 +59,8 @@
 ```bash
 cd /media/ubuntu/data4t/syx/soma_work/research-SOMA
 git pull
+# 若直连 GitHub 超时，改用国内镜像拉取：
+# git pull https://ghfast.top/https://github.com/jabin-hao/research-SOMA.git main
 ls -la ../sodata
 ```
 
