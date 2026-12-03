@@ -7,7 +7,7 @@
 ## 1. 环境与隔离约束
 
 - **目录完全隔离**：Conda 环境、pip 依赖、PyTorch 自带 CUDA/cuDNN/cuBLAS 库、DINOv2/ResNet50 权重、CUDA/Triton/Inductor 编译缓存、日志与临时文件全部限制在 `/media/ubuntu/data4t/syx` 内，不写入 `/home/ubuntu`、`/tmp`、`/home/F` 或系统目录。
-- **双卡论文同款配置（DDP）**：使用 [run_train_ddp.py](run_train_ddp.py) + `torchrun --standalone --nproc_per_node=2` 在物理双卡 `0,1`（2× RTX PRO 4000 Blackwell，24 GB × 2）上运行，每卡 `per_gpu_batch_size=2`（全局 `batch_size=4`，与原论文一致）。相比原版 `DataParallel` 跨双路 PCIe 每步重复搬运权重造成的严重瓶颈，DDP 在各卡常驻一份模型，提速 100 倍以上。若仅使用单卡，可改用 [run_train.py](run_train.py) 加 `--gpu 1 --batch-size 2`。
+- **双卡论文同款配置（DDP）**：使用 [run_train_ddp.py](run_train_ddp.py) + `torchrun --master_addr=127.0.0.1 --master_port=29500 --nproc_per_node=2` 在物理双卡 `0,1`（2× RTX PRO 4000 Blackwell，24 GB × 2）上运行，每卡 `per_gpu_batch_size=2`（全局 `batch_size=4`，与原论文一致）。相比原版 `DataParallel` 跨双路 PCIe 每步重复搬运权重造成的严重瓶颈，DDP 在各卡常驻一份模型，提速 100 倍以上。若仅使用单卡，可改用 [run_train.py](run_train.py) 加 `--gpu 1 --batch-size 2`。
 - **Blackwell 架构适配**：RTX PRO 4000 Blackwell（`sm_120`，驱动 CUDA 12.8）使用 `cu128` 版 PyTorch 与 torchvision。
 - **零源码修改**：[run_train_ddp.py](run_train_ddp.py)、[run_train.py](run_train.py) 与 [run_test.py](run_test.py) 在内存中关闭 OpenCV 多线程防 `DataLoader` 死锁，并重定向 [models/encoder.py](../models/encoder.py) 中硬编码的 `/home/F/.../facebookresearch_dinov2_main` 路径，不修改任何原仓库代码。
 
@@ -87,11 +87,11 @@ cd /media/ubuntu/data4t/syx/soma_work/research-SOMA
 source server/env.sh
 conda activate "$CONDA_ENV_PATH"
 
-nohup torchrun --standalone --nproc_per_node=2 server/run_train_ddp.py > "$WORK/train.log" 2>&1 &
+nohup torchrun --master_addr=127.0.0.1 --master_port=29500 --nproc_per_node=2 server/run_train_ddp.py > "$WORK/train.log" 2>&1 &
 echo "DDP 训练主进程 PID: $!"
 ```
 
-> 若习惯用 `tmux`，也可以先 `tmux new -s soma` 后再运行 `torchrun --standalone --nproc_per_node=2 server/run_train_ddp.py 2>&1 | tee -a "$WORK/train.log"`，按 `Ctrl+B` 松手再按 `D` 切回后台。启动后运行 `nvidia-smi` 确认：**GPU 0 与 GPU 1 各起一个进程且显存占用均衡**。
+> 若习惯用 `tmux`，也可以先 `tmux new -s soma` 后再运行 `torchrun --master_addr=127.0.0.1 --master_port=29500 --nproc_per_node=2 server/run_train_ddp.py 2>&1 | tee -a "$WORK/train.log"`，按 `Ctrl+B` 松手再按 `D` 切回后台。启动后运行 `nvidia-smi` 确认：**GPU 0 与 GPU 1 各起一个进程且显存占用均衡**。
 
 ### 步骤 4：训练监控与断点续训
 
@@ -127,7 +127,7 @@ python -u server/run_test.py --per-dataset 2>&1 | tee "$WORK/test.log"
 
 ### 常用启动参数
 
-- `server/run_train_ddp.py`（双卡推荐，`torchrun --standalone --nproc_per_node=2` 启动）：
+- `server/run_train_ddp.py`（双卡推荐，`torchrun --master_addr=127.0.0.1 --master_port=29500 --nproc_per_node=2` 启动）：
   - `--per-gpu-batch-size`：默认 `2`（双卡全局 `batch_size=4`，与论文一致）
   - `--lr`：默认 `5e-5`
   - `--epochs`：默认 `100`

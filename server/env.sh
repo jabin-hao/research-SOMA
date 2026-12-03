@@ -8,6 +8,11 @@ export CONDA_ENV_PATH="${SOMA_CONDA_ENV:-$BASE/conda_envs/soma}"
 # Use dual GPUs 0,1 by default (override via SOMA_GPU_ID, e.g. export SOMA_GPU_ID=1)
 export CUDA_VISIBLE_DEVICES="${SOMA_GPU_ID:-0,1}"
 
+# Bind single-node DDP communication strictly to IPv4 loopback (avoid unreachable IPv6 timeouts)
+export GLOO_SOCKET_IFNAME=lo
+export NCCL_SOCKET_IFNAME=lo
+export MASTER_ADDR=127.0.0.1
+
 # Keep all conda, pip, torch, CUDA/Triton/inductor, huggingface, matplotlib, wandb, and temp files under $BASE
 export CONDA_ENVS_DIRS="$BASE/conda_envs"
 export CONDA_PKGS_DIRS="$BASE/.cache/conda_pkgs"
