@@ -23,6 +23,12 @@ def parse_args():
     parser.add_argument("--log-interval", type=int, default=50)
     parser.add_argument("--data-root", type=str, default=os.path.join(work, "sodata"))
     parser.add_argument("--dino-dir", type=str, default=os.path.join(work, "facebookresearch_dinov2_main"))
+    parser.add_argument("--init-weights", type=str, default="")
+    parser.add_argument("--amp-dtype", type=str, choices=["fp16", "bf16"], default="fp16")
+    parser.add_argument("--safe-loss", action="store_true")
+    parser.add_argument("--save-dir", type=str, default="checkpoints")
+    parser.add_argument("--val-log", type=str, default="val_loss.txt")
+    parser.add_argument("--lr-patience", type=int, default=5)
     return parser.parse_args()
 
 
@@ -91,34 +97,81 @@ def _init_distributed():
     return world_size, rank, local_rank, device
 
 
-def _evaluate(ddp_model, val_loader, device, world_size):
+def _safe_flow_loss(pred_flow, gt_flow, certainty=None, eps=1e-8):
+    import torch
+    import torch.nn.functional as F
+
+    epe_sq = (pred_flow - gt_flow).pow(2).sum(dim=1)
+    rmse = torch.sqrt(epe_sq.mean() + eps)
+    result = {"rmse": rmse}
+    if certainty is not None:
+        epe = torch.sqrt(epe_sq + eps).unsqueeze(1)
+        gt_target = torch.exp(-epe)
+        result["certainty_loss"] = F.mse_loss(torch.sigmoid(certainty), gt_target)
+    return result
+
+
+def _safe_uni_loss(flow_pred, flow_gt, num_patches=4, eps=1e-8):
+    import torch
+
+    bsz, _, height, width = flow_pred.shape
+    patch_h = height // num_patches
+    patch_w = width // num_patches
+    losses = []
+    for b in range(bsz):
+        patch_rmses = []
+        for i in range(num_patches):
+            for j in range(num_patches):
+                pred_patch = flow_pred[b, :, i * patch_h : (i + 1) * patch_h, j * patch_w : (j + 1) * patch_w]
+                gt_patch = flow_gt[b, :, i * patch_h : (i + 1) * patch_h, j * patch_w : (j + 1) * patch_w]
+                error = torch.sqrt((pred_patch - gt_patch).pow(2).sum(dim=0) + eps)
+                patch_rmses.append(error.mean())
+        stacked = torch.stack(patch_rmses)
+        losses.append(torch.sqrt(stacked.var(unbiased=True) + eps))
+    return torch.mean(torch.stack(losses))
+
+
+def _evaluate(ddp_model, val_loader, device, world_size, amp_dtype):
     import torch
     import torch.distributed as dist
     import torch.nn.functional as F
-    from models.loss import flow_loss
 
     ddp_model.eval()
     total_loss = 0.0
     num_batches = 0
+    total_imgs = 0
+    cmr1_imgs = 0
     with torch.no_grad():
         for batch in val_loader:
             sar = batch["sar_transformed"].to(device, non_blocking=True)
             opt = batch["opt_original"].to(device, non_blocking=True)
             gt_flow = batch["warp"].to(device, non_blocking=True).permute(0, 3, 1, 2)
 
-            output = ddp_model(sar, opt)
+            with torch.amp.autocast("cuda", dtype=amp_dtype):
+                output = ddp_model(sar, opt)
             pred_flow_up = F.interpolate(
-                output["flow_final"], size=gt_flow.shape[2:], mode="bilinear", align_corners=False
+                output["flow_final"].float(), size=gt_flow.shape[2:], mode="bilinear", align_corners=False
             )
-            loss = flow_loss(pred_flow_up, gt_flow)["rmse"]
-            total_loss += loss.item()
+            sq_err = (pred_flow_up - gt_flow.float()).pow(2).sum(dim=1)
+            batch_rmse = torch.sqrt(sq_err.mean() + 1e-8)
+            img_rmses = torch.sqrt(sq_err.view(sq_err.size(0), -1).mean(dim=1) + 1e-8)
+
+            total_loss += batch_rmse.item()
             num_batches += 1
+            total_imgs += sq_err.size(0)
+            cmr1_imgs += int((img_rmses < 1.0).sum().item())
 
     if world_size > 1:
-        stats = torch.tensor([total_loss, float(num_batches)], dtype=torch.float64, device=device)
+        stats = torch.tensor(
+            [total_loss, float(num_batches), float(cmr1_imgs), float(total_imgs)],
+            dtype=torch.float64,
+            device=device,
+        )
         dist.all_reduce(stats, op=dist.ReduceOp.SUM)
-        return (stats[0] / stats[1]).item()
-    return total_loss / max(num_batches, 1)
+        val_rmse = (stats[0] / stats[1]).item()
+        val_cmr1 = 100.0 * (stats[2] / max(stats[3], 1.0)).item()
+        return val_rmse, val_cmr1
+    return total_loss / max(num_batches, 1), 100.0 * cmr1_imgs / max(total_imgs, 1)
 
 
 def main():
@@ -137,7 +190,10 @@ def main():
     if sys.path[0] != repo_dir:
         sys.path.insert(0, repo_dir)
     os.chdir(repo_dir)
-    os.makedirs("checkpoints", exist_ok=True)
+    os.makedirs(args.save_dir, exist_ok=True)
+    val_log_dir = os.path.dirname(os.path.abspath(args.val_log))
+    if val_log_dir:
+        os.makedirs(val_log_dir, exist_ok=True)
 
     import torch
     import torch.distributed as dist
@@ -153,6 +209,11 @@ def main():
     from models.encoder import Encoder
     from models.loss import flow_loss, rb_loss, uni_loss
     from models.matcher import GLAM
+
+    amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
+    use_scaler = args.amp_dtype == "fp16"
+    flow_loss_fn = _safe_flow_loss if args.safe_loss else flow_loss
+    uni_loss_fn = _safe_uni_loss if args.safe_loss else uni_loss
 
     world_size, rank, local_rank, device = _init_distributed()
     is_main = rank == 0
@@ -189,7 +250,8 @@ def main():
         gpu_names = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
         print(
             f"DDP initialized | world_size={world_size} | per_gpu_bs={args.per_gpu_batch_size} "
-            f"| global_bs={args.per_gpu_batch_size * world_size} | GPUs={gpu_names}",
+            f"| global_bs={args.per_gpu_batch_size * world_size} | amp={args.amp_dtype} "
+            f"| safe_loss={args.safe_loss} | save_dir={args.save_dir} | GPUs={gpu_names}",
             flush=True,
         )
         print(
@@ -206,15 +268,17 @@ def main():
         weight_decay=1e-4,
     )
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode="min", factor=0.5, patience=5
+        optimizer, mode="min", factor=0.5, patience=args.lr_patience
     )
-    scaler = torch.amp.GradScaler("cuda")
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
     base_lrs = [pg["lr"] for pg in optimizer.param_groups]
 
     start_epoch = 0
     best_val_loss = float("inf")
     patience = 0
-    checkpoint_path = "checkpoints/backup.pth"
+    checkpoint_path = os.path.join(args.save_dir, "backup.pth")
+    best_ckpt_path = os.path.join(args.save_dir, "best_modelss_ex.pth")
+    loaded_init_weights = False
 
     if os.path.exists(checkpoint_path):
         if is_main:
@@ -224,12 +288,23 @@ def main():
         raw_model.matcher.load_state_dict(checkpoint["matcher"])
         optimizer.load_state_dict(checkpoint["optimizer"])
         scheduler.load_state_dict(checkpoint["scheduler"])
-        scaler.load_state_dict(checkpoint["scaler"])
+        if use_scaler and "scaler" in checkpoint:
+            scaler.load_state_dict(checkpoint["scaler"])
         start_epoch = checkpoint["epoch"] + 1
         best_val_loss = checkpoint.get("best_val_loss", best_val_loss)
         patience = checkpoint.get("patience", 0)
         if is_main:
             print(f"Resumed from epoch {start_epoch} (best_val_loss={best_val_loss:.4f})", flush=True)
+    elif args.init_weights:
+        init_path = args.init_weights if os.path.isabs(args.init_weights) else os.path.join(repo_dir, args.init_weights)
+        if not os.path.exists(init_path):
+            raise FileNotFoundError(f"Initial weights not found: {init_path}")
+        if is_main:
+            print(f"Initializing model weights from {init_path}...", flush=True)
+        init_ckpt = torch.load(init_path, map_location=device)
+        raw_model.encoder.load_state_dict(init_ckpt["encoder"])
+        raw_model.matcher.load_state_dict(init_ckpt["matcher"])
+        loaded_init_weights = True
 
     transform = transforms.Compose([transforms.ToTensor()])
     train_set = SODataset(
@@ -274,6 +349,26 @@ def main():
     )
 
     total_steps = len(train_loader)
+
+    if loaded_init_weights and start_epoch == 0:
+        init_val_loss, init_cmr1 = _evaluate(model, val_loader, device, world_size, amp_dtype)
+        best_val_loss = init_val_loss
+        if is_main:
+            with open(args.val_log, "a", encoding="utf-8") as f:
+                f.write(f"Init Baseline | Val Loss: {init_val_loss:.4f} | Val CMR@1px: {init_cmr1:.2f}%\n")
+            torch.save(
+                {
+                    "encoder": raw_model.encoder.state_dict(),
+                    "matcher": raw_model.matcher.state_dict(),
+                },
+                best_ckpt_path,
+            )
+            print(
+                f"Initial baseline before fine-tuning | Val Loss: {init_val_loss:.4f} "
+                f"| Val CMR@1px: {init_cmr1:.2f}% -> copied to {best_ckpt_path}",
+                flush=True,
+            )
+
     for epoch in range(start_epoch, args.epochs):
         if train_sampler is not None:
             train_sampler.set_epoch(epoch)
@@ -289,6 +384,8 @@ def main():
 
         model.train()
         total_loss = 0.0
+        valid_steps = 0
+        skipped_steps = 0
         epoch_t0 = time.time()
 
         for step_idx, batch in enumerate(train_loader, start=1):
@@ -296,55 +393,69 @@ def main():
             opt = batch["opt_original"].to(device, non_blocking=True)
             gt_flow = batch["warp"].to(device, non_blocking=True).permute(0, 3, 1, 2)
 
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
 
-            with torch.amp.autocast("cuda"):
+            with torch.amp.autocast("cuda", dtype=amp_dtype):
                 output = model(sar, opt)
-                pred_flow = output["flow_final"]
-                cer = output["certainty"]
-                flow_1 = output["flow_1"]
-                flow_2 = output["flow_2"]
-                flow_4 = output["flow_4"]
-                flow_8 = output["flow_8"]
-                pred_flow_4 = output["flow_4_pred"]
-                delta_flow_4 = output["flow_4_delta"]
-                pred_flow_8 = output["flow_8_pred"]
-                delta_flow_8 = output["flow_8_delta"]
-                delta_flow_2 = output["flow_2_delta"]
-                delta_flow_1 = output["flow_1_delta"]
 
-                tf_loss_8 = flow_loss(pred_flow_8, delta_flow_8)
-                tf_loss_4 = flow_loss(pred_flow_4, delta_flow_4)
-                tf_loss = tf_loss_4["rmse"] + tf_loss_8["rmse"]
+            pred_flow = output["flow_final"].float()
+            cer = output["certainty"].float()
+            flow_1 = output["flow_1"].float()
+            flow_2 = output["flow_2"].float()
+            flow_4 = output["flow_4"].float()
+            flow_8 = output["flow_8"].float()
+            pred_flow_4 = output["flow_4_pred"].float()
+            delta_flow_4 = output["flow_4_delta"].float()
+            pred_flow_8 = output["flow_8_pred"].float()
+            delta_flow_8 = output["flow_8_delta"].float()
+            delta_flow_2 = output["flow_2_delta"].float()
+            delta_flow_1 = output["flow_1_delta"].float()
 
-                loss_dict = flow_loss(pred_flow, gt_flow, certainty=cer)
+            tf_loss_8 = flow_loss_fn(pred_flow_8, delta_flow_8)
+            tf_loss_4 = flow_loss_fn(pred_flow_4, delta_flow_4)
+            tf_loss = tf_loss_4["rmse"] + tf_loss_8["rmse"]
 
-                delta_flow_8 = F.interpolate(delta_flow_8, size=(512, 512), mode="bilinear", align_corners=False)
-                delta_flow_4 = F.interpolate(delta_flow_4, size=(512, 512), mode="bilinear", align_corners=False)
+            loss_dict = flow_loss_fn(pred_flow, gt_flow, certainty=cer)
 
-                delta_supervision_8 = F.l1_loss(delta_flow_8, gt_flow - flow_8)
-                delta_supervision_4 = F.l1_loss(delta_flow_4, gt_flow - flow_4)
-                delta_supervision_2 = F.l1_loss(delta_flow_2, gt_flow - flow_2)
-                delta_supervision_1 = F.l1_loss(delta_flow_1, gt_flow - flow_1)
-                delta_supervision = (
-                    0.125 * delta_supervision_8
-                    + 0.25 * delta_supervision_4
-                    + 0.5 * delta_supervision_2
-                    + delta_supervision_1
-                )
+            delta_flow_8 = F.interpolate(delta_flow_8, size=(512, 512), mode="bilinear", align_corners=False)
+            delta_flow_4 = F.interpolate(delta_flow_4, size=(512, 512), mode="bilinear", align_corners=False)
 
-                warp_rmse = loss_dict["rmse"]
-                warp_loss = rb_loss(pred_flow, gt_flow)
-                uni_loss_val = uni_loss(pred_flow, gt_flow)
-                certainty_loss = loss_dict["certainty_loss"]
+            delta_supervision_8 = F.l1_loss(delta_flow_8, gt_flow - flow_8)
+            delta_supervision_4 = F.l1_loss(delta_flow_4, gt_flow - flow_4)
+            delta_supervision_2 = F.l1_loss(delta_flow_2, gt_flow - flow_2)
+            delta_supervision_1 = F.l1_loss(delta_flow_1, gt_flow - flow_1)
+            delta_supervision = (
+                0.125 * delta_supervision_8
+                + 0.25 * delta_supervision_4
+                + 0.5 * delta_supervision_2
+                + delta_supervision_1
+            )
 
-                loss = (
-                    warp_loss
-                    + 0.5 * tf_loss
-                    + 0.1 * uni_loss_val
-                    + 0.1 * delta_supervision
-                    + 0.1 * certainty_loss
-                )
+            warp_rmse = loss_dict["rmse"]
+            warp_loss = rb_loss(pred_flow, gt_flow)
+            uni_loss_val = uni_loss_fn(pred_flow, gt_flow)
+            certainty_loss = loss_dict["certainty_loss"]
+
+            loss = (
+                warp_loss
+                + 0.5 * tf_loss
+                + 0.1 * uni_loss_val
+                + 0.1 * delta_supervision
+                + 0.1 * certainty_loss
+            )
+
+            is_bad = 0 if torch.isfinite(loss) else 1
+            if world_size > 1:
+                bad_tensor = torch.tensor(is_bad, dtype=torch.int32, device=device)
+                dist.all_reduce(bad_tensor, op=dist.ReduceOp.MAX)
+                is_bad = int(bad_tensor.item())
+
+            if is_bad:
+                skipped_steps += 1
+                if is_main:
+                    print(f"[Warning] Epoch {epoch} step {step_idx}: non-finite loss detected, skipping step.", flush=True)
+                optimizer.zero_grad(set_to_none=True)
+                continue
 
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
@@ -353,6 +464,7 @@ def main():
             scaler.update()
 
             total_loss += loss.item()
+            valid_steps += 1
             if is_main and (step_idx == 1 or step_idx % args.log_interval == 0 or step_idx == total_steps):
                 elapsed = time.time() - epoch_t0
                 sec_per_it = elapsed / step_idx
@@ -365,24 +477,24 @@ def main():
                 )
 
         if world_size > 1:
-            train_stats = torch.tensor([total_loss, float(total_steps)], dtype=torch.float64, device=device)
+            train_stats = torch.tensor([total_loss, float(valid_steps)], dtype=torch.float64, device=device)
             dist.all_reduce(train_stats, op=dist.ReduceOp.SUM)
-            avg_train_loss = (train_stats[0] / train_stats[1]).item()
+            avg_train_loss = (train_stats[0] / max(train_stats[1], 1.0)).item()
         else:
-            avg_train_loss = total_loss / max(total_steps, 1)
+            avg_train_loss = total_loss / max(valid_steps, 1)
 
-        val_loss = _evaluate(model, val_loader, device, world_size)
+        val_loss, val_cmr1 = _evaluate(model, val_loader, device, world_size, amp_dtype)
         scheduler.step(val_loss)
 
         stop_flag = False
         if is_main:
-            with open("val_loss.txt", "a", encoding="utf-8") as f:
-                f.write(f"Epoch {epoch} | Val Loss: {val_loss:.4f}\n")
+            with open(args.val_log, "a", encoding="utf-8") as f:
+                f.write(f"Epoch {epoch} | Val Loss: {val_loss:.4f} | Val CMR@1px: {val_cmr1:.2f}%\n")
 
             epoch_min = (time.time() - epoch_t0) / 60.0
             print(
-                f"Epoch {epoch} finished in {epoch_min:.1f}m | "
-                f"Train Loss: {avg_train_loss:.4f} | Val Loss: {val_loss:.4f}",
+                f"Epoch {epoch} finished in {epoch_min:.1f}m | Train Loss: {avg_train_loss:.4f} "
+                f"| Val Loss: {val_loss:.4f} | Val CMR@1px: {val_cmr1:.2f}% (skipped={skipped_steps})",
                 flush=True,
             )
 
@@ -408,9 +520,9 @@ def main():
                         "encoder": raw_model.encoder.state_dict(),
                         "matcher": raw_model.matcher.state_dict(),
                     },
-                    "checkpoints/best_modelss_ex.pth",
+                    best_ckpt_path,
                 )
-                print("New best model saved.", flush=True)
+                print(f"New best model saved to {best_ckpt_path}.", flush=True)
             else:
                 patience += 1
                 if patience >= args.early_stop:
