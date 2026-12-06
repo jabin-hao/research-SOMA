@@ -156,3 +156,34 @@ $$\mathcal{L} = \mathcal{L}_{\text{warp}} + 0.5\,\mathcal{L}_{\text{cons}} + 0.1
    - 最优权重（Epoch 38, `Val RMSE=0.9030 px`）：`/media/ubuntu/data4t/syx/soma_work/research-SOMA/checkpoints/best_modelss_ex.pth`（若已执行备份则同时在 `/media/ubuntu/data4t/syx/soma_work/best_epoch38_rmse0.9030.pth`）
    - 训练日志 / 验证曲线 / 测试报告：`/media/ubuntu/data4t/syx/soma_work/train.log`、`research-SOMA/val_loss.txt`、`/media/ubuntu/data4t/syx/soma_work/test.log`
    - 配准可视化样例与直方图：`/media/ubuntu/data4t/syx/soma_work/research-SOMA/vis/`
+
+---
+
+## 七、核心训练概念直觉速查（学习率 & 随机种子）
+
+### 1. 学习率（Learning Rate, `lr`）：决定每次参数更新“迈多大步”
+
+训练神经网络本质上像蒙眼从山上往谷底走：梯度指明“往哪边下坡”，**学习率就是每一步迈出的步长**：
+
+$$\theta_{\text{新}} = \theta_{\text{旧}} - \text{lr} \times \text{梯度}$$
+
+- **太大**：一脚跨过谷底甚至越走越高（loss 剧烈震荡或直接 `nan` 炸掉）；
+- **太小**：磨蹭半天挪不动，或者卡在小土坑里出不来。
+
+**SOMA 里的三段式学习率调度（结合实测日志）**：
+1. **线性预热（Warmup，Epoch 0–4）**：`lr` 从 `1e-5` 逐轮升到 `5e-5`。刚初始化时网络方向是乱的，先小步试探防走偏；
+2. **中速主下降（Epoch 5–31）**：保持 `5e-5` 大步下降，把 `Val RMSE` 从 `24 px` 一路压到 `2–3 px`；
+3. **自适应减半精修（`ReduceLROnPlateau(factor=0.5, patience=5)`）**：发现指标停滞就自动把步长砍半（`5e-5 → 2.5e-5 → 1.25e-5`）。在**本次 SOMA 实测中，Epoch 32 刚减半到 `2.5e-5`，验证集误差立刻从 `2.41 px` 跳水到 `1.05 px`，并在 Epoch 38 冲到 `0.9030 px`**——这正是“后期靠小学习率磨进 1 像素谷底”的典型表现。
+
+> **为什么打印日志里总是两个学习率（如 `[5e-05, 2.5e-05]`）？**
+> 这是**分组差异化学习率**：`GLAM` 匹配器用 `1× lr`，而前端 `Encoder`（ResNet50 + FGE）用 `0.5× lr`。前面特征层若改太快，后面匹配头刚学好的对应关系就会不断失效，所以前端稳半拍。
+
+---
+
+### 2. 随机种子（Random Seed, `seed`）：给随机过程锁定“同一条起点”
+
+计算机没有真随机，所谓“随机”是用固定数学公式推出来的**伪随机序列**；**随机种子（如 `seed=2025`）就是这套序列的编号**——同一个编号吐出的“随机数”序列每次一模一样。
+
+**在 SOMA 复现中的两个关键作用**：
+1. **评估时固定同一套“考卷”（最关键）**：[datasets/dataloader.py](datasets/dataloader.py) 测试时会随机生成 $\pm 20^\circ$ 旋转和 $\pm 50\text{ px}$ 平移来考模型。如果不设 `seed=2025`，每次 `run_test.py` 抽到的难易程度都不一样，微调前后的分数波动就分不清是模型变好了还是题变简单了；固定 `seed=2025` 才能保证**同一份考卷公平打分**。
+2. **训练时控制可复现性**：控制网络初始随机权重与每轮 `shuffle=True` 的图片顺序，让多次实验的收敛对比更有参考意义（注：GPU 并行浮点累加等微弱随机性仍会有极小差异）。
