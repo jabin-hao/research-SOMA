@@ -9,28 +9,56 @@ from matplotlib.patches import Rectangle
 
 
 # ==============================================================================
-# Editable reproduction metrics: update these values after future 1px fine-tuning
-# and re-run `python server/plot_paper_tables.py` to regenerate all figures.
+# Reproduction metrics: Stage 1 (Ep.38 fp16) and Stage 2 (+bf16 FT, 35 epochs).
+# Update values below and re-run `python server/plot_paper_tables.py` anytime.
 # ==============================================================================
 REPRO_DATA = {
-    "sen12_ours": {
+    "sen12_ep38": {
         "label": "SOMA (Ours, Ep.38)",
         "cmr": [75.06, 99.51, 99.88, 100.00, 100.00],  # 1px, 2px, 3px, 4px, 5px (%)
-        "r_avg": 0.88,  # 0.8775 px rounded to 2 decimals to match paper format
+        "r_avg": 0.88,  # 0.8775 px
     },
-    "whu_ours": {
+    "sen12_ft": {
+        "label": "SOMA (Ours, +bf16 FT)",
+        "cmr": [73.23, 99.51, 99.88, 100.00, 100.00],  # 1px, 2px, 3px, 4px, 5px (%)
+        "r_avg": 0.90,  # full-set RMSE 0.9033 px (<5px RMSE: 0.8837 px)
+        "r_avg_lt5": 0.88,
+    },
+    "whu_ep38": {
         "label": "Ours (Ep.38)",
         "cmr5": 96.03,
-        "r_avg_lt5": 1.80,  # Avg RMSE of pairs with RMSE < 5px (1.8027)
-        "r_avg_all": 2.09,  # Full-set average RMSE (2.0909)
+        "cmr3": 86.64,
+        "cmr2": 64.26,
+        "cmr1": 11.91,
+        "r_avg_lt5": 1.80,  # 1.8027 px
+        "r_avg_all": 2.09,  # 2.0909 px
     },
-    "os_ours": {
+    "whu_ft": {
+        "label": "Ours (+bf16 FT)",
+        "cmr5": 96.39,
+        "cmr3": 92.06,
+        "cmr2": 85.92,
+        "cmr1": 49.82,
+        "r_avg_lt5": 1.21,  # 1.2095 px
+        "r_avg_all": 1.61,  # 1.6063 px
+    },
+    "os_ep38": {
         "label": "Ours (Ep.38)",
         "cmr5": 98.58,
-        "r_avg_lt5": 1.95,  # Avg RMSE of pairs with RMSE < 5px (1.9539)
-        "r_avg_all": 2.02,  # Full-set average RMSE (2.0172)
         "cmr3": 90.80,
+        "cmr2": 59.67,
         "cmr1": 3.54,
+        "r_avg_lt5": 1.95,  # 1.9539 px
+        "r_avg_all": 2.02,  # 2.0172 px
+    },
+    "os_ft": {
+        "label": "Ours (+bf16 FT)",
+        "cmr5": 99.29,
+        "cmr3": 98.11,
+        "cmr2": 83.02,
+        "cmr1": 12.74,
+        "r_avg_lt5": 1.53,  # 1.5252 px
+        "r_avg_all": 1.66,  # 1.6579 px
     },
 }
 
@@ -120,24 +148,23 @@ def _draw_rule(ax, y, x0=0.015, x1=0.985, lw=0.8):
 
 
 def draw_table1_sen12(fig, ax):
-    """Render Table 1 style SEN1-2 comparison (Paper baselines & SOMA vs Ours)."""
-    ours = REPRO_DATA["sen12_ours"]
-    x_method = 0.028
-    x_cols = [0.395, 0.502, 0.609, 0.716, 0.823, 0.935]
+    """Render Table 1 style SEN1-2 comparison (Paper, Ours Ep.38, Ours +bf16 FT)."""
+    ep38 = REPRO_DATA["sen12_ep38"]
+    ft = REPRO_DATA["sen12_ft"]
+    x_method = 0.024
+    x_cols = [0.405, 0.510, 0.615, 0.720, 0.825, 0.935]
     headers = ["1px", "2px", "3px", "4px", "5px"]
-    fs_head = 10.2
-    fs_body = 9.8
-    fs_cite = 9.0
-    fs_note = 8.3
+    fs_head = 10.1
+    fs_body = 9.6
+    fs_cite = 8.9
+    fs_note = 8.1
 
-    # Build row layout top-to-bottom using explicit step heights
-    # Coordinates will run from y = total_h down to 0
     header_h = 2.05
-    baseline_h = 1.48
-    soma_h = 0.92
+    baseline_h = 1.46
+    soma_h = 0.90
     delta_h = 0.82
-    foot_h = 0.75
-    total_h = header_h + len(SEN12_BASELINES) * baseline_h + 2 * soma_h + delta_h + foot_h + 0.35
+    foot_h = 0.80
+    total_h = header_h + len(SEN12_BASELINES) * baseline_h + 3 * soma_h + delta_h + foot_h + 0.35
 
     _init_table_ax(ax, total_h)
 
@@ -151,11 +178,9 @@ def draw_table1_sen12(fig, ax):
     ax.text(cmr_center, y_g, r"CMR@Threshold (%) $\uparrow$", ha="center", va="center", fontsize=fs_head, fontweight="bold")
     ax.text(x_cols[5], y_g - 0.12, r"$\mathbf{R}_{\mathit{avg}}\;\downarrow$", ha="center", va="center", fontsize=fs_head, fontweight="bold")
 
-    # Cmidrule under CMR@Threshold
     y_cmid = y - 0.96
     _draw_rule(ax, y_cmid, x0=x_cols[0] - 0.048, x1=x_cols[4] + 0.048, lw=0.75)
 
-    # Sub-headers
     y_sub = y - 1.38
     for idx, label in enumerate(headers):
         ax.text(x_cols[idx], y_sub, label, ha="center", va="center", fontsize=fs_head - 0.2)
@@ -163,21 +188,20 @@ def draw_table1_sen12(fig, ax):
     y_mid_top = y - 1.82
     _draw_rule(ax, y_mid_top, lw=0.85)
 
-    # Collect numeric rows for automatic best / second-best ranking
     numeric_rows = []
     for _, _, cmr in SEN12_BASELINES:
         numeric_rows.append(list(cmr) + [None])
     numeric_rows.append(list(SEN12_PAPER["cmr"]) + [SEN12_PAPER["r_avg"]])
-    numeric_rows.append(list(ours["cmr"]) + [ours["r_avg"]])
+    numeric_rows.append(list(ep38["cmr"]) + [ep38["r_avg"]])
+    numeric_rows.append(list(ft["cmr"]) + [ft["r_avg"]])
     ranks = _rank_columns(numeric_rows, [True, True, True, True, True, False])
 
     underline_targets = []
     cur_y = y_mid_top
 
-    # Baseline rows
     for row_idx, (name, cite, cmr) in enumerate(SEN12_BASELINES):
-        y_top_row = cur_y - 0.42
-        y_bot_row = cur_y - 1.06
+        y_top_row = cur_y - 0.41
+        y_bot_row = cur_y - 1.04
         y_num = 0.5 * (y_top_row + y_bot_row) + 0.06
         ax.text(x_method, y_top_row, name, ha="left", va="center", fontsize=fs_body)
         ax.text(x_method, y_bot_row, cite, ha="left", va="center", fontsize=fs_cite, color="#222222")
@@ -192,18 +216,18 @@ def draw_table1_sen12(fig, ax):
                 underline_targets.append(t_obj)
         cur_y -= baseline_h
 
-    # Midrule separating baselines and SOMA rows
     cur_y -= 0.06
     _draw_rule(ax, cur_y, lw=0.80)
 
-    # SOMA Paper & SOMA Ours rows
+    n_base = len(SEN12_BASELINES)
     soma_entries = [
-        (len(SEN12_BASELINES), SEN12_PAPER["label"], SEN12_PAPER["cmr"], f"{SEN12_PAPER['r_avg']:.2f}*"),
-        (len(SEN12_BASELINES) + 1, ours["label"], ours["cmr"], f"{ours['r_avg']:.2f}"),
+        (n_base, SEN12_PAPER["label"], SEN12_PAPER["cmr"], f"{SEN12_PAPER['r_avg']:.2f}*"),
+        (n_base + 1, ep38["label"], ep38["cmr"], f"{ep38['r_avg']:.2f}"),
+        (n_base + 2, ft["label"], ft["cmr"], f"{ft['r_avg']:.2f}"),
     ]
     for row_idx, label, cmr, r_str in soma_entries:
-        y_row = cur_y - 0.48
-        is_ours = row_idx == len(SEN12_BASELINES) + 1
+        y_row = cur_y - 0.46
+        is_ft = row_idx == n_base + 2
         ax.text(
             x_method,
             y_row,
@@ -211,7 +235,7 @@ def draw_table1_sen12(fig, ax):
             ha="left",
             va="center",
             fontsize=fs_body,
-            fontweight="bold" if is_ours else "normal",
+            fontweight="bold" if is_ft else "normal",
         )
         for c in range(6):
             txt_str = f"{cmr[c]:.2f}" if c < 5 else r_str
@@ -222,7 +246,7 @@ def draw_table1_sen12(fig, ax):
                 underline_targets.append(t_obj)
         cur_y -= soma_h
 
-    # Gray shaded delta row (Ours vs. Paper)
+    # Gray shaded delta row (+bf16 FT vs. Paper)
     delta_top = cur_y - 0.02
     delta_bot = delta_top - delta_h
     rect = Rectangle(
@@ -235,8 +259,8 @@ def draw_table1_sen12(fig, ax):
     )
     ax.add_patch(rect)
     y_delta = 0.5 * (delta_top + delta_bot)
-    ax.text(x_method, y_delta, "vs. Paper", ha="left", va="center", fontsize=fs_cite, style="italic", color="#222222")
-    deltas = [ours["cmr"][i] - SEN12_PAPER["cmr"][i] for i in range(5)] + [ours["r_avg"] - SEN12_PAPER["r_avg"]]
+    ax.text(x_method, y_delta, "+bf16 vs. Paper", ha="left", va="center", fontsize=fs_cite, style="italic", color="#222222")
+    deltas = [ft["cmr"][i] - SEN12_PAPER["cmr"][i] for i in range(5)] + [ft["r_avg"] - SEN12_PAPER["r_avg"]]
     for c, dval in enumerate(deltas):
         ax.text(
             x_cols[c],
@@ -255,7 +279,7 @@ def draw_table1_sen12(fig, ax):
     ax.text(
         0.02,
         y_bot_rule - 0.36,
-        r"*Paper $R_{\mathrm{avg}}$ from Table 3 (SOMA full); Ours evaluated on 818 SEN1-2 test pairs (seed=2025).",
+        r"*Paper $R_{\mathrm{avg}}$ from Table 3 (SOMA full); Ours evaluated on 818 SEN1-2 test pairs (seed=2025, <5px RMSE: 0.88).",
         ha="left",
         va="center",
         fontsize=fs_note,
@@ -265,25 +289,27 @@ def draw_table1_sen12(fig, ax):
     _underline_text_objects(fig, ax, underline_targets)
 
 
-def draw_table2_generalization(fig, ax):
+def draw_table2_generalization(fig, ax, compact=False):
     """Render Table 4 style zero-shot cross-dataset generalization comparison."""
-    whu = REPRO_DATA["whu_ours"]
-    os_d = REPRO_DATA["os_ours"]
+    whu_ep38 = REPRO_DATA["whu_ep38"]
+    whu_ft = REPRO_DATA["whu_ft"]
+    os_ep38 = REPRO_DATA["os_ep38"]
+    os_ft = REPRO_DATA["os_ft"]
 
-    x_ds = 0.025
-    x_res = 0.245
-    x_src = 0.385
-    x_setup = 0.565
-    x_cmr5 = 0.770
+    x_ds = 0.022
+    x_res = 0.242
+    x_src = 0.372
+    x_setup = 0.575
+    x_cmr5 = 0.775
     x_ravg = 0.925
-    fs_head = 9.8
-    fs_body = 9.4
-    fs_small = 8.6
-    fs_note = 8.1
+    fs_head = 9.4 if compact else 9.8
+    fs_body = 9.0 if compact else 9.4
+    fs_small = 8.3 if compact else 8.6
+    fs_note = 7.7 if compact else 8.1
 
     header_h = 1.15
-    block_h = 2.65
-    foot_h = 0.85
+    block_h = 3.32
+    foot_h = 0.95
     total_h = header_h + 2 * block_h + foot_h + 0.30
 
     _init_table_ax(ax, total_h)
@@ -303,29 +329,18 @@ def draw_table2_generalization(fig, ax):
     _draw_rule(ax, y_mid, lw=0.85)
 
     blocks = [
-        (
-            "WHU-SEN-City",
-            GEN_PAPER["WHU-SEN-City"],
-            whu["label"],
-            whu["cmr5"],
-            whu["r_avg_lt5"],
-        ),
-        (
-            "OSdataset",
-            GEN_PAPER["OSdataset"],
-            os_d["label"],
-            os_d["cmr5"],
-            os_d["r_avg_lt5"],
-        ),
+        ("WHU-SEN-City", GEN_PAPER["WHU-SEN-City"], whu_ep38, whu_ft),
+        ("OSdataset", GEN_PAPER["OSdataset"], os_ep38, os_ft),
     ]
 
     underline_targets = []
     cur_y = y_mid
 
-    for b_idx, (ds_name, p_info, o_label, o_cmr5, o_ravg) in enumerate(blocks):
-        y_r1 = cur_y - 0.52
-        y_r2 = cur_y - 1.25
-        y_meta = 0.5 * (y_r1 + y_r2)
+    for b_idx, (ds_name, p_info, ep38_d, ft_d) in enumerate(blocks):
+        y_r1 = cur_y - 0.48
+        y_r2 = cur_y - 1.18
+        y_r3 = cur_y - 1.88
+        y_meta = y_r2
 
         ax.text(x_ds, y_meta, ds_name, ha="left", va="center", fontsize=fs_body, fontweight="bold")
         ax.text(x_res, y_meta, p_info["res"], ha="center", va="center", fontsize=fs_body)
@@ -334,14 +349,16 @@ def draw_table2_generalization(fig, ax):
         ranks = _rank_columns(
             [
                 [p_info["cmr5"], p_info["r_avg"]],
-                [o_cmr5, o_ravg],
+                [ep38_d["cmr5"], ep38_d["r_avg_lt5"]],
+                [ft_d["cmr5"], ft_d["r_avg_lt5"]],
             ],
             [True, False],
         )
 
         row_specs = [
             (0, y_r1, "Paper", False, f"{p_info['cmr5']:.2f}", f"{p_info['r_avg']:.2f}"),
-            (1, y_r2, o_label, True, f"{o_cmr5:.2f}", f"{o_ravg:.2f}*"),
+            (1, y_r2, ep38_d["label"], False, f"{ep38_d['cmr5']:.2f}", f"{ep38_d['r_avg_lt5']:.2f}*"),
+            (2, y_r3, ft_d["label"], True, f"{ft_d['cmr5']:.2f}", f"{ft_d['r_avg_lt5']:.2f}*"),
         ]
         for r_i, y_r, setup_txt, bold_label, c_str, r_str in row_specs:
             ax.text(
@@ -360,12 +377,12 @@ def draw_table2_generalization(fig, ax):
                 if r_i in sec_r:
                     underline_targets.append(t_obj)
 
-        # Gray delta row
-        d_top = y_r2 - 0.36
+        # Gray delta row (+bf16 FT vs. Paper)
+        d_top = y_r3 - 0.36
         d_bot = d_top - 0.72
         rect = Rectangle(
-            (x_setup - 0.085, d_bot),
-            0.985 - (x_setup - 0.085),
+            (x_setup - 0.105, d_bot),
+            0.985 - (x_setup - 0.105),
             0.72,
             facecolor="#E1E1E1",
             edgecolor="none",
@@ -373,9 +390,9 @@ def draw_table2_generalization(fig, ax):
         )
         ax.add_patch(rect)
         y_d = 0.5 * (d_top + d_bot)
-        ax.text(x_setup, y_d, "vs. Paper", ha="center", va="center", fontsize=fs_small, style="italic", color="#222222")
-        ax.text(x_cmr5, y_d, _fmt_delta(o_cmr5 - p_info["cmr5"]), ha="center", va="center", fontsize=fs_small, style="italic")
-        ax.text(x_ravg, y_d, _fmt_delta(o_ravg - p_info["r_avg"]), ha="center", va="center", fontsize=fs_small, style="italic")
+        ax.text(x_setup, y_d, "+bf16 vs. Paper", ha="center", va="center", fontsize=fs_small, style="italic", color="#222222")
+        ax.text(x_cmr5, y_d, _fmt_delta(ft_d["cmr5"] - p_info["cmr5"]), ha="center", va="center", fontsize=fs_small, style="italic")
+        ax.text(x_ravg, y_d, _fmt_delta(ft_d["r_avg_lt5"] - p_info["r_avg"]), ha="center", va="center", fontsize=fs_small, style="italic")
 
         cur_y = d_bot - 0.08
         if b_idx == 0:
@@ -385,8 +402,9 @@ def draw_table2_generalization(fig, ax):
     _draw_rule(ax, y_bot_rule, lw=1.55)
     ax.text(
         0.02,
-        y_bot_rule - 0.38,
-        f"*Mean RMSE for pairs <5px matching test.py; full-set RMSE: {whu['r_avg_all']:.2f} (WHU-SEN-City), {os_d['r_avg_all']:.2f} (OSdataset).",
+        y_bot_rule - 0.36,
+        f"*Pairs <5px RMSE; full-set RMSE: {whu_ft['r_avg_all']:.2f} (WHU) / {os_ft['r_avg_all']:.2f} (OS). "
+        f"+bf16 jumps: WHU 1px {whu_ep38['cmr1']:.2f}->{whu_ft['cmr1']:.2f}%, OS 3px {os_ep38['cmr3']:.2f}->{os_ft['cmr3']:.2f}%.",
         ha="left",
         va="center",
         fontsize=fs_note,
@@ -397,9 +415,9 @@ def draw_table2_generalization(fig, ax):
 
 
 def draw_table3_soma_vs_crft(fig, ax, compact=False):
-    """Render unified 512x512 cross-method comparison: CRFT (512) vs SOMA (Ours)."""
-    sen_ours = REPRO_DATA["sen12_ours"]
-    os_ours = REPRO_DATA["os_ours"]
+    """Render unified 512x512 cross-method comparison: CRFT-512 vs SOMA (+bf16 FT)."""
+    sen_ft = REPRO_DATA["sen12_ft"]
+    os_ft = REPRO_DATA["os_ft"]
 
     x_method = 0.022
     x_ds = 0.425
@@ -442,8 +460,8 @@ def draw_table3_soma_vs_crft(fig, ax, compact=False):
     rows = [
         ("CRFT-512 (Official Best)", "OSdataset (In-Domain)", "512", 1.06, "AEPE", 93.23, 64.09),
         ("CRFT-512 (Official Best)", "RoadScene (In-Domain)", "512", 1.58, "AEPE", 85.82, 46.46),
-        (sen_ours["label"], "OSdataset (Zero-Shot)", "512", os_ours["r_avg_all"], "RMSE", os_ours["cmr3"], os_ours["cmr1"]),
-        (sen_ours["label"], "SEN1-2 (In-Domain)", "512", sen_ours["r_avg"], "RMSE", sen_ours["cmr"][2], sen_ours["cmr"][0]),
+        (sen_ft["label"], "OSdataset (Zero-Shot)", "512", os_ft["r_avg_all"], "RMSE", os_ft["cmr3"], os_ft["cmr1"]),
+        (sen_ft["label"], "SEN1-2 (In-Domain)", "512", sen_ft["r_avg"], "RMSE", sen_ft["cmr"][2], sen_ft["cmr"][0]),
     ]
     ranks = _rank_columns([[r[3], r[5], r[6]] for r in rows], [False, True, True])
 
@@ -483,7 +501,7 @@ def draw_table3_soma_vs_crft(fig, ax, compact=False):
     ax.text(
         0.02,
         y_bot_rule - 0.38,
-        "Note: CRFT-512 evaluates at 512×512 after 1500/100+ epochs in-domain training; SOMA trained 38 epochs on SEN1-2 only.",
+        "Note: CRFT-512 evaluates at 512×512 after 1500/100+ epochs in-domain training; zero-shot SOMA reaches 98.11% @3px on OSdataset.",
         ha="left",
         va="center",
         fontsize=fs_note,
@@ -502,20 +520,20 @@ def save_single(draw_fn, figsize, out_path):
 
 
 def save_combined(out_path):
-    fig = plt.figure(figsize=(16.6, 7.8), dpi=300)
-    gs = fig.add_gridspec(2, 2, width_ratios=[1.02, 1.05], height_ratios=[1.18, 1.0], wspace=0.06, hspace=0.16)
+    fig = plt.figure(figsize=(16.8, 8.6), dpi=300)
+    gs = fig.add_gridspec(2, 2, width_ratios=[1.02, 1.08], height_ratios=[1.32, 1.0], wspace=0.06, hspace=0.16)
 
     ax_left = fig.add_subplot(gs[:, 0])
     ax_top_r = fig.add_subplot(gs[0, 1])
     ax_bot_r = fig.add_subplot(gs[1, 1])
 
     draw_table1_sen12(fig, ax_left)
-    draw_table2_generalization(fig, ax_top_r)
+    draw_table2_generalization(fig, ax_top_r, compact=True)
     draw_table3_soma_vs_crft(fig, ax_bot_r, compact=True)
 
     ax_left.set_title("(a) Table 1 Style: SEN1-2 Comparison (Paper vs. Ours)", fontsize=10.5, fontweight="bold", pad=6)
-    ax_top_r.set_title("(b) Table 4 Style: Zero-Shot Generalization (Paper vs. Ours)", fontsize=10.5, fontweight="bold", pad=6)
-    ax_bot_r.set_title("(c) Unified 512×512 Comparison: CRFT vs. SOMA", fontsize=10.5, fontweight="bold", pad=6)
+    ax_top_r.set_title("(b) Table 4 Style: Zero-Shot Generalization (Ep.38 -> +bf16 FT)", fontsize=10.5, fontweight="bold", pad=6)
+    ax_bot_r.set_title("(c) Unified 512×512 Comparison: CRFT-512 vs. SOMA (+bf16 FT)", fontsize=10.5, fontweight="bold", pad=6)
 
     fig.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.15)
     plt.close(fig)
@@ -531,9 +549,9 @@ def main():
     os.makedirs(args.out_dir, exist_ok=True)
     _configure_matplotlib()
 
-    save_single(draw_table1_sen12, (8.6, 6.2), os.path.join(args.out_dir, "table1_sen12.png"))
-    save_single(draw_table2_generalization, (7.6, 3.6), os.path.join(args.out_dir, "table2_generalization.png"))
-    save_single(draw_table3_soma_vs_crft, (8.4, 3.1), os.path.join(args.out_dir, "table3_soma_vs_crft.png"))
+    save_single(draw_table1_sen12, (8.8, 6.6), os.path.join(args.out_dir, "table1_sen12.png"))
+    save_single(draw_table2_generalization, (8.0, 4.3), os.path.join(args.out_dir, "table2_generalization.png"))
+    save_single(draw_table3_soma_vs_crft, (8.6, 3.2), os.path.join(args.out_dir, "table3_soma_vs_crft.png"))
     save_combined(os.path.join(args.out_dir, "soma_repro_combined.png"))
 
 
