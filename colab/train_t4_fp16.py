@@ -18,6 +18,13 @@ def parse_args():
     parser.add_argument("--per-gpu-batch-size", type=int, default=1)
     parser.add_argument("--grad-accum", type=int, default=4, help="Default 1x4=4 effective batch size.")
     parser.add_argument("--num-workers", type=int, default=2, help="Use 2 or 0 to stay inside Colab 12.7 GB RAM.")
+    parser.add_argument(
+        "--amp-dtype",
+        type=str,
+        choices=["fp32", "fp16"],
+        default="fp32",
+        help="Default fp32 avoids fp16 backward overflow and bf16 7-bit quantization on T4.",
+    )
     parser.add_argument("--lr", type=float, default=1.25e-5)
     parser.add_argument("--warmup-epochs", type=int, default=2)
     parser.add_argument("--epochs", type=int, default=20)
@@ -62,7 +69,7 @@ def main():
 
     eff_bs = args.per_gpu_batch_size * max(1, args.grad_accum)
     print(
-        f"[Config] amp=fp16 + safe_loss (bf16 forbidden on T4) | bs={args.per_gpu_batch_size} x accum={args.grad_accum} "
+        f"[Config] amp={args.amp_dtype} + safe_loss (bf16 forbidden on T4) | bs={args.per_gpu_batch_size} x accum={args.grad_accum} "
         f"(effective_bs={eff_bs}) | workers={args.num_workers} | lr={args.lr} | epochs={args.epochs}",
         flush=True,
     )
@@ -83,7 +90,7 @@ def main():
         "--per-gpu-batch-size", str(args.per_gpu_batch_size),
         "--grad-accum", str(args.grad_accum),
         "--num-workers", str(args.num_workers),
-        "--amp-dtype", "fp16",
+        "--amp-dtype", args.amp_dtype,
         "--safe-loss",
         "--lr", str(args.lr),
         "--warmup-epochs", str(args.warmup_epochs),

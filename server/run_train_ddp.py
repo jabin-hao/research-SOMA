@@ -46,7 +46,7 @@ def parse_args():
     parser.add_argument("--data-root", type=str, default=os.path.join(work, "sodata"))
     parser.add_argument("--dino-dir", type=str, default=os.path.join(work, "facebookresearch_dinov2_main"))
     parser.add_argument("--init-weights", type=str, default="")
-    parser.add_argument("--amp-dtype", type=str, choices=["fp16", "bf16"], default="fp16")
+    parser.add_argument("--amp-dtype", type=str, choices=["fp16", "bf16", "fp32"], default="fp16")
     parser.add_argument("--safe-loss", action="store_true")
     parser.add_argument("--save-dir", type=str, default="checkpoints")
     parser.add_argument("--val-log", type=str, default="val_loss.txt")
@@ -181,7 +181,7 @@ def _evaluate(ddp_model, val_loader, device, world_size, amp_dtype):
             opt = batch["opt_original"].to(device, non_blocking=True)
             gt_flow = batch["warp"].to(device, non_blocking=True).permute(0, 3, 1, 2)
 
-            with torch.amp.autocast("cuda", dtype=amp_dtype):
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
                 output = ddp_model(sar, opt)
             pred_flow_up = F.interpolate(
                 output["flow_final"].float(), size=gt_flow.shape[2:], mode="bilinear", align_corners=False
@@ -252,7 +252,12 @@ def main():
     from models.loss import flow_loss, rb_loss, uni_loss
     from models.matcher import GLAM
 
-    amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
+    if args.amp_dtype == "fp32":
+        amp_dtype = torch.float32
+    elif args.amp_dtype == "bf16":
+        amp_dtype = torch.bfloat16
+    else:
+        amp_dtype = torch.float16
     use_scaler = args.amp_dtype == "fp16"
     flow_loss_fn = _safe_flow_loss if args.safe_loss else flow_loss
     uni_loss_fn = _safe_uni_loss if args.safe_loss else uni_loss
@@ -448,7 +453,7 @@ def main():
             opt = batch["opt_original"].to(device, non_blocking=True)
             gt_flow = batch["warp"].to(device, non_blocking=True).permute(0, 3, 1, 2)
 
-            with torch.amp.autocast("cuda", dtype=amp_dtype):
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
                 output = model(sar, opt)
 
             pred_flow = output["flow_final"].float()

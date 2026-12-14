@@ -15,7 +15,13 @@ def parse_args():
     parser.add_argument("--data-root", type=str, default="/content/sodata")
     parser.add_argument("--dino-dir", type=str, default="/content/dinov2")
     parser.add_argument("--save-dir", type=str, default="/content/drive/MyDrive/paper/SOMA_workspace/colab_t4/ckpt_ft1px_fp16")
-    parser.add_argument("--batch-sizes", type=str, default="1,2", help="Comma-separated per-GPU batch sizes to probe.")
+    parser.add_argument(
+        "--modes",
+        type=str,
+        default="fp32:1,fp16:1",
+        help="Comma-separated dtype:bs probes (e.g. fp32:1,fp16:1 or fp32:1,fp32:2).",
+    )
+    parser.add_argument("--batch-sizes", type=str, default="", help="Optional legacy override (adds fp16 probes).")
     parser.add_argument("--num-workers", type=int, default=2, help="DataLoader workers to probe (2 or 0 recommended on Colab).")
     parser.add_argument("--seed", type=int, default=2025)
     parser.add_argument("--repo-dir", type=str, default=repo_dir)
@@ -151,11 +157,21 @@ def main():
     else:
         print(f"[Data] WARNING: {sen_dir} not found, falling back to synthetic 512x512 tensors.", flush=True)
 
-    bs_list = [int(x.strip()) for x in args.batch_sizes.split(",") if x.strip()]
+    if args.batch_sizes.strip():
+        probes = [("fp32", 1)] + [("fp16", int(x.strip())) for x in args.batch_sizes.split(",") if x.strip()]
+    else:
+        probes = []
+        for item in args.modes.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            dt_s, bs_s = item.split(":")
+            probes.append((dt_s.strip().lower(), int(bs_s.strip())))
+
     safe_configs = []
 
-    for bs in bs_list:
-        print(f"\n--- Probing per_gpu_batch_size={bs} (fp16 + safe_loss) ---", flush=True)
+    for mode_dtype, bs in probes:
+        print(f"\n--- Probing {mode_dtype} per_gpu_batch_size={bs} (safe_loss) ---", flush=True)
         optimizer = torch.optim.AdamW(
             [
                 {"params": model.matcher.parameters(), "lr": 1.25e-5},
@@ -163,8 +179,11 @@ def main():
             ],
             weight_decay=1e-4,
         )
-        scaler = torch.amp.GradScaler("cuda", enabled=True)
+        use_amp = mode_dtype == "fp16"
+        use_scaler = mode_dtype == "fp16"
+        scaler = torch.amp.GradScaler("cuda", init_scale=1.0, enabled=use_scaler)
         model.train()
+        max_micro = 3 if use_scaler else 1
 
         try:
             torch.cuda.empty_cache()
@@ -189,7 +208,7 @@ def main():
             last_loss = 0.0
             last_grad_norm = float("nan")
 
-            for micro in range(1, 6):
+            for micro in range(1, max_micro + 1):
                 t0 = time.perf_counter()
                 if it is not None:
                     try:
@@ -206,7 +225,7 @@ def main():
                     gt_flow = torch.randn(bs, 2, 512, 512, device=device) * 4.0
 
                 optimizer.zero_grad(set_to_none=True)
-                with torch.amp.autocast("cuda", dtype=torch.float16):
+                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
                     feats_sar = model.encoder(sar, "sar")["sar"]
                     feats_opt = model.encoder(opt, "opt")["opt"]
                     output = model.matcher(feats_sar, feats_opt)
@@ -277,21 +296,21 @@ def main():
             r_used, r_tot, r_pct = _ram_gb()
             if passed_step:
                 print(
-                    f"[PASS] bs={bs} | step={dt:.2f}s | warp_rmse={last_rmse:.4f} | "
+                    f"[PASS] {mode_dtype} bs={bs} | step={dt:.2f}s | warp_rmse={last_rmse:.4f} | "
                     f"loss={last_loss:.4f} | grad_norm={last_grad_norm:.3f} (finite, scale={scaler.get_scale():g}) | "
                     f"Peak VRAM={peak_gb:.2f}/{total_vram_gb:.2f} GB ({100*peak_gb/total_vram_gb:.1f}%) | "
                     f"RAM={r_used:.2f}/{r_tot:.2f} GB ({r_pct:.1f}%)",
                     flush=True,
                 )
-                safe_configs.append((bs, peak_gb))
+                safe_configs.append((mode_dtype, bs, peak_gb))
             else:
                 print(
-                    f"[FAIL] bs={bs} | grads stayed non-finite after 5 backoff steps | "
+                    f"[FAIL] {mode_dtype} bs={bs} | grads stayed non-finite after {max_micro} step(s) | "
                     f"sample bad_params={last_bad_params} | Peak VRAM={peak_gb:.2f}/{total_vram_gb:.2f} GB",
                     flush=True,
                 )
         except torch.cuda.OutOfMemoryError:
-            print(f"[OOM] bs={bs} exceeded T4 VRAM ({total_vram_gb:.2f} GB). Skip bs={bs}.", flush=True)
+            print(f"[OOM] {mode_dtype} bs={bs} exceeded T4 VRAM ({total_vram_gb:.2f} GB). Skip.", flush=True)
         finally:
             optimizer.zero_grad(set_to_none=True)
             del optimizer, scaler
@@ -299,12 +318,14 @@ def main():
             torch.cuda.empty_cache()
 
     print("\n=== Smoke Test Summary ===", flush=True)
-    if any(b == 2 and v < total_vram_gb - 1.2 for b, v in safe_configs):
-        print("RECOMMENDED for effective global_bs=4: --per-gpu-batch-size 2 --grad-accum 2", flush=True)
-    elif any(b == 1 for b, _ in safe_configs):
-        print("RECOMMENDED for effective global_bs=4: --per-gpu-batch-size 1 --grad-accum 4", flush=True)
+    if any(m == "fp32" and b == 1 for m, b, _ in safe_configs):
+        print("RECOMMENDED for effective global_bs=4 (zero fp16 overflow / zero bf16 quantization): --amp-dtype fp32 --per-gpu-batch-size 1 --grad-accum 4", flush=True)
+    elif any(m == "fp16" and b == 2 and v < total_vram_gb - 1.2 for m, b, v in safe_configs):
+        print("RECOMMENDED for effective global_bs=4: --amp-dtype fp16 --per-gpu-batch-size 2 --grad-accum 2", flush=True)
+    elif any(m == "fp16" and b == 1 for m, b, _ in safe_configs):
+        print("RECOMMENDED for effective global_bs=4: --amp-dtype fp16 --per-gpu-batch-size 1 --grad-accum 4", flush=True)
     else:
-        raise RuntimeError("Neither bs=1 nor bs=2 succeeded in smoke test.")
+        raise RuntimeError("No probed mode passed smoke test.")
 
 
 if __name__ == "__main__":
