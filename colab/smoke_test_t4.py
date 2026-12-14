@@ -132,6 +132,9 @@ def main():
         print(f"[Weights] Loaded {args.checkpoint}", flush=True)
     else:
         print(f"[Weights] WARNING: checkpoint not found ({args.checkpoint}), testing random init weights.", flush=True)
+        ckpt_dir = os.path.dirname(args.checkpoint) if args.checkpoint else ""
+        if ckpt_dir and os.path.isdir(ckpt_dir):
+            print(f"[Weights] Files in {ckpt_dir}: {sorted(os.listdir(ckpt_dir))}", flush=True)
 
     SODataset = _load_so_dataset(repo_dir)
     sen_dir = os.path.join(args.data_root, "SEN1-2")
@@ -166,8 +169,6 @@ def main():
         try:
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats(device)
-            t0 = time.perf_counter()
-
             if real_ds is not None:
                 loader = DataLoader(
                     real_ds,
@@ -176,73 +177,119 @@ def main():
                     num_workers=max(0, args.num_workers),
                     pin_memory=True,
                 )
-                batch = next(iter(loader))
-                sar = batch["sar_transformed"].to(device, non_blocking=True)
-                opt = batch["opt_original"].to(device, non_blocking=True)
-                gt_flow = batch["warp"].to(device, non_blocking=True).permute(0, 3, 1, 2)
-                del loader
+                it = iter(loader)
             else:
-                sar = torch.rand(bs, 3, 512, 512, device=device)
-                opt = torch.rand(bs, 3, 512, 512, device=device)
-                gt_flow = torch.randn(bs, 2, 512, 512, device=device) * 4.0
+                loader = None
+                it = None
 
-            optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", dtype=torch.float16):
-                feats_sar = model.encoder(sar, "sar")["sar"]
-                feats_opt = model.encoder(opt, "opt")["opt"]
-                output = model.matcher(feats_sar, feats_opt)
+            passed_step = False
+            last_bad_params = []
+            dt = 0.0
+            last_rmse = 0.0
+            last_loss = 0.0
+            last_grad_norm = float("nan")
 
-            pred_flow = output["flow_final"].float()
-            cer = output["certainty"].float()
-            flow_1, flow_2, flow_4, flow_8 = (
-                output["flow_1"].float(),
-                output["flow_2"].float(),
-                output["flow_4"].float(),
-                output["flow_8"].float(),
-            )
-            tf_loss = (
-                _safe_flow_loss(output["flow_4_pred"].float(), output["flow_4_delta"].float())["rmse"]
-                + _safe_flow_loss(output["flow_8_pred"].float(), output["flow_8_delta"].float())["rmse"]
-            )
-            loss_dict = _safe_flow_loss(pred_flow, gt_flow, certainty=cer)
-            d8 = F.interpolate(output["flow_8_delta"].float(), size=(512, 512), mode="bilinear", align_corners=False)
-            d4 = F.interpolate(output["flow_4_delta"].float(), size=(512, 512), mode="bilinear", align_corners=False)
-            delta_sup = (
-                0.125 * F.l1_loss(d8, gt_flow - flow_8)
-                + 0.25 * F.l1_loss(d4, gt_flow - flow_4)
-                + 0.5 * F.l1_loss(output["flow_2_delta"].float(), gt_flow - flow_2)
-                + F.l1_loss(output["flow_1_delta"].float(), gt_flow - flow_1)
-            )
-            loss = (
-                rb_loss(pred_flow, gt_flow)
-                + 0.5 * tf_loss
-                + 0.1 * _safe_uni_loss(pred_flow, gt_flow)
-                + 0.1 * delta_sup
-                + 0.1 * loss_dict["certainty_loss"]
-            )
-            if not torch.isfinite(loss):
-                raise RuntimeError(f"Non-finite loss: {loss.item()}")
+            for micro in range(1, 6):
+                t0 = time.perf_counter()
+                if it is not None:
+                    try:
+                        batch = next(it)
+                    except StopIteration:
+                        it = iter(loader)
+                        batch = next(it)
+                    sar = batch["sar_transformed"].to(device, non_blocking=True)
+                    opt = batch["opt_original"].to(device, non_blocking=True)
+                    gt_flow = batch["warp"].to(device, non_blocking=True).permute(0, 3, 1, 2)
+                else:
+                    sar = torch.rand(bs, 3, 512, 512, device=device)
+                    opt = torch.rand(bs, 3, 512, 512, device=device)
+                    gt_flow = torch.randn(bs, 2, 512, 512, device=device) * 4.0
 
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            if not torch.isfinite(grad_norm):
-                raise RuntimeError(f"Non-finite grad_norm: {grad_norm.item()}")
-            scaler.step(optimizer)
-            scaler.update()
-            torch.cuda.synchronize(device)
+                optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", dtype=torch.float16):
+                    feats_sar = model.encoder(sar, "sar")["sar"]
+                    feats_opt = model.encoder(opt, "opt")["opt"]
+                    output = model.matcher(feats_sar, feats_opt)
 
-            dt = time.perf_counter() - t0
+                pred_flow = output["flow_final"].float()
+                cer = output["certainty"].float()
+                flow_1, flow_2, flow_4, flow_8 = (
+                    output["flow_1"].float(),
+                    output["flow_2"].float(),
+                    output["flow_4"].float(),
+                    output["flow_8"].float(),
+                )
+                tf_loss = (
+                    _safe_flow_loss(output["flow_4_pred"].float(), output["flow_4_delta"].float())["rmse"]
+                    + _safe_flow_loss(output["flow_8_pred"].float(), output["flow_8_delta"].float())["rmse"]
+                )
+                loss_dict = _safe_flow_loss(pred_flow, gt_flow, certainty=cer)
+                d8 = F.interpolate(output["flow_8_delta"].float(), size=(512, 512), mode="bilinear", align_corners=False)
+                d4 = F.interpolate(output["flow_4_delta"].float(), size=(512, 512), mode="bilinear", align_corners=False)
+                delta_sup = (
+                    0.125 * F.l1_loss(d8, gt_flow - flow_8)
+                    + 0.25 * F.l1_loss(d4, gt_flow - flow_4)
+                    + 0.5 * F.l1_loss(output["flow_2_delta"].float(), gt_flow - flow_2)
+                    + F.l1_loss(output["flow_1_delta"].float(), gt_flow - flow_1)
+                )
+                loss = (
+                    rb_loss(pred_flow, gt_flow)
+                    + 0.5 * tf_loss
+                    + 0.1 * _safe_uni_loss(pred_flow, gt_flow)
+                    + 0.1 * delta_sup
+                    + 0.1 * loss_dict["certainty_loss"]
+                )
+                if not torch.isfinite(loss):
+                    raise RuntimeError(f"Non-finite loss: {loss.item()}")
+
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                scale_before = scaler.get_scale()
+                scaler.step(optimizer)
+                scaler.update()
+                scale_after = scaler.get_scale()
+                torch.cuda.synchronize(device)
+
+                dt = time.perf_counter() - t0
+                last_rmse = loss_dict["rmse"].item()
+                last_loss = loss.item()
+                last_grad_norm = grad_norm.item()
+
+                if torch.isfinite(grad_norm) and scale_after >= scale_before:
+                    passed_step = True
+                    break
+
+                last_bad_params = [
+                    n for n, p in model.named_parameters()
+                    if p.grad is not None and not torch.isfinite(p.grad).all()
+                ][:5]
+                print(
+                    f"[Backoff] step {micro}: grad_norm={last_grad_norm}, "
+                    f"GradScaler {scale_before:g} -> {scale_after:g} (bad_params={last_bad_params})",
+                    flush=True,
+                )
+
+            if loader is not None:
+                del loader
+
             peak_gb = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
             r_used, r_tot, r_pct = _ram_gb()
-            print(
-                f"[PASS] bs={bs} | step={dt:.2f}s | warp_rmse={loss_dict['rmse'].item():.4f} | "
-                f"loss={loss.item():.4f} | grad_norm={grad_norm.item():.3f} (finite) | "
-                f"Peak VRAM={peak_gb:.2f}/{total_vram_gb:.2f} GB ({100*peak_gb/total_vram_gb:.1f}%) | "
-                f"RAM={r_used:.2f}/{r_tot:.2f} GB ({r_pct:.1f}%)",
-                flush=True,
-            )
-            safe_configs.append((bs, peak_gb))
+            if passed_step:
+                print(
+                    f"[PASS] bs={bs} | step={dt:.2f}s | warp_rmse={last_rmse:.4f} | "
+                    f"loss={last_loss:.4f} | grad_norm={last_grad_norm:.3f} (finite, scale={scaler.get_scale():g}) | "
+                    f"Peak VRAM={peak_gb:.2f}/{total_vram_gb:.2f} GB ({100*peak_gb/total_vram_gb:.1f}%) | "
+                    f"RAM={r_used:.2f}/{r_tot:.2f} GB ({r_pct:.1f}%)",
+                    flush=True,
+                )
+                safe_configs.append((bs, peak_gb))
+            else:
+                print(
+                    f"[FAIL] bs={bs} | grads stayed non-finite after 5 backoff steps | "
+                    f"sample bad_params={last_bad_params} | Peak VRAM={peak_gb:.2f}/{total_vram_gb:.2f} GB",
+                    flush=True,
+                )
         except torch.cuda.OutOfMemoryError:
             print(f"[OOM] bs={bs} exceeded T4 VRAM ({total_vram_gb:.2f} GB). Skip bs={bs}.", flush=True)
         finally:
