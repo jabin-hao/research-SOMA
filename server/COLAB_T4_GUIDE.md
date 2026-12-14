@@ -6,7 +6,7 @@
 
 ## 0. 准备工作（Google Drive 建议目录）
 
-在你的 Google Drive 中建一个目录 `/MyDrive/SOMA_workspace/colab_t4/`，放入：
+在你的 Google Drive 中建一个目录 `/MyDrive/paper/SOMA_workspace/colab_t4/`，放入：
 - 压缩包：`SEN1-2.zip`（必需），可选 `WHU-SEN-City.zip`、`OSdataset.zip`
 - Stage 1 权重：`best_epoch38_rmse0.9030.pth`（即 [checkpoints/best_modelss_ex.pth](file:///D:/code/paper/research-SOMA/checkpoints/best_modelss_ex.pth)）
 
@@ -40,7 +40,7 @@ if not os.path.isfile(f"{DINO_DIR}/hubconf.py"):
     subprocess.run(["git", "clone", "--depth", "1", "https://github.com/facebookresearch/dinov2.git", DINO_DIR], check=True)
 
 # 4. 从 Google Drive 解压 SOPatch 数据集到 Colab 本地盘 /content/sodata
-DRIVE_DIR = "/content/drive/MyDrive/SOMA_workspace/colab_t4"
+DRIVE_DIR = "/content/drive/MyDrive/paper/SOMA_workspace/colab_t4"
 DATA_ROOT = "/content/sodata"
 os.makedirs(DATA_ROOT, exist_ok=True)
 for name in ("SEN1-2", "WHU-SEN-City", "OSdataset"):
@@ -61,17 +61,17 @@ for name in ("SEN1-2", "WHU-SEN-City", "OSdataset"):
 ```bash
 %cd /content/research-SOMA
 SOMA_BASE=/content/soma_cache python -u server/run_phase0_diag.py \
-  --checkpoint /content/drive/MyDrive/SOMA_workspace/colab_t4/best_epoch38_rmse0.9030.pth \
+  --checkpoint /content/drive/MyDrive/paper/SOMA_workspace/colab_t4/best_epoch38_rmse0.9030.pth \
   --data-root /content/sodata \
   --dino-dir /content/dinov2 \
-  --out-dir /content/drive/MyDrive/SOMA_workspace/colab_t4/phase0_diag \
+  --out-dir /content/drive/MyDrive/paper/SOMA_workspace/colab_t4/phase0_diag \
   --batch-size 2 \
   --seed 2025 \
   --vis-count 3
 ```
 
 > **快速冒烟预览（仅测 50 对/档，约 1~2 分钟）**：可临时加上 `--max-samples 50 --skip-baseline`。  
-> 跑完后在 Drive `/MyDrive/SOMA_workspace/colab_t4/phase0_diag/` 即可查看：
+> 跑完后在 Drive `/MyDrive/paper/SOMA_workspace/colab_t4/phase0_diag/` 即可查看：
 > - `phase0_boundary_curves.png`（旋转 `±5°~±90°`、缩放 `1.0~[0.8,1.2]`、SAR 斑点噪声退化曲线）
 > - `phase0_summary.json` / `phase0_summary.csv`（含参数量、T4 峰值显存、单对推理延迟）
 > - `vis/*.png`（最佳对齐 & 典型失效样本的 8×8 棋盘格与像素误差热力图）
@@ -87,7 +87,7 @@ SOMA_BASE=/content/soma_cache python -u server/run_phase0_diag.py \
 SOMA_BASE=/content/soma_cache python -u server/run_train_ddp.py \
   --data-root /content/sodata \
   --dino-dir /content/dinov2 \
-  --init-weights /content/drive/MyDrive/SOMA_workspace/colab_t4/best_epoch38_rmse0.9030.pth \
+  --init-weights /content/drive/MyDrive/paper/SOMA_workspace/colab_t4/best_epoch38_rmse0.9030.pth \
   --per-gpu-batch-size 1 \
   --grad-accum 4 \
   --num-workers 2 \
@@ -98,8 +98,8 @@ SOMA_BASE=/content/soma_cache python -u server/run_train_ddp.py \
   --epochs 20 \
   --early-stop 0 \
   --lr-patience 4 \
-  --save-dir /content/drive/MyDrive/SOMA_workspace/colab_t4/ckpt_ft1px_fp16 \
-  --val-log /content/drive/MyDrive/SOMA_workspace/colab_t4/val_loss_ft1px_fp16.txt
+  --save-dir /content/drive/MyDrive/paper/SOMA_workspace/colab_t4/ckpt_ft1px_fp16 \
+  --val-log /content/drive/MyDrive/paper/SOMA_workspace/colab_t4/val_loss_ft1px_fp16.txt
 ```
 
 - **为什么 `num_workers=2` 与 `per-gpu-batch-size=1`？**：严格锁死在免费 Colab 的 `12.7 GB` 系统内存与 `16 GB` 显存安全线内（如实测显存充裕可试 `--per-gpu-batch-size 2 --grad-accum 2`）。
@@ -112,10 +112,10 @@ SOMA_BASE=/content/soma_cache python -u server/run_train_ddp.py \
 ```bash
 %cd /content/research-SOMA
 SOMA_BASE=/content/soma_cache python -u server/run_phase0_diag.py \
-  --checkpoint /content/drive/MyDrive/SOMA_workspace/colab_t4/ckpt_ft1px_fp16/best_cmr1.pth \
+  --checkpoint /content/drive/MyDrive/paper/SOMA_workspace/colab_t4/ckpt_ft1px_fp16/best_cmr1.pth \
   --data-root /content/sodata \
   --dino-dir /content/dinov2 \
-  --out-dir /content/drive/MyDrive/SOMA_workspace/colab_t4/phase1_eval \
+  --out-dir /content/drive/MyDrive/paper/SOMA_workspace/colab_t4/phase1_eval \
   --batch-size 2 \
   --seed 2025 \
   --vis-count 2

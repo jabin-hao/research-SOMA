@@ -13,10 +13,10 @@ def parse_args():
     parser = argparse.ArgumentParser(
         description="Run strict Whole-image evaluation + rotation/scale boundary sweeps on Colab T4."
     )
-    parser.add_argument("--checkpoint", type=str, default="/content/drive/MyDrive/SOMA_workspace/colab_t4/best_epoch38_rmse0.9030.pth")
+    parser.add_argument("--checkpoint", type=str, default="/content/drive/MyDrive/paper/SOMA_workspace/colab_t4/best_epoch38_rmse0.9030.pth")
     parser.add_argument("--data-root", type=str, default="/content/sodata")
     parser.add_argument("--dino-dir", type=str, default="/content/dinov2")
-    parser.add_argument("--out-dir", type=str, default="/content/drive/MyDrive/SOMA_workspace/colab_t4/eval_t4")
+    parser.add_argument("--out-dir", type=str, default="/content/drive/MyDrive/paper/SOMA_workspace/colab_t4/eval_t4")
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--num-workers", type=int, default=2, help="2 or 0 recommended for Colab 12.7 GB RAM.")
     parser.add_argument("--seed", type=int, default=2025)
