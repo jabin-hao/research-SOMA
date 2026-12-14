@@ -1,12 +1,25 @@
 """Zero-source-edit evaluation launcher for SOMA on an isolated dual-GPU (0,1) server."""
 import argparse
+import importlib.util
 import os
 import random
 import sys
 
 
+def _default_base_dir():
+    for key in ("BASE", "SOMA_BASE"):
+        if os.environ.get(key):
+            return os.environ[key]
+    if os.path.isdir("/media/ubuntu/data4t/syx"):
+        return "/media/ubuntu/data4t/syx"
+    if os.path.isdir("/content"):
+        return "/content/soma_cache"
+    repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(repo_dir, ".soma_cache")
+
+
 def _default_work_dir():
-    base = os.environ.get("BASE", os.environ.get("SOMA_BASE", "/media/ubuntu/data4t/syx"))
+    base = _default_base_dir()
     return os.environ.get("WORK", os.environ.get("SOMA_WORK", os.path.join(base, "soma_work")))
 
 
@@ -14,11 +27,12 @@ def parse_args():
     work = _default_work_dir()
     repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     parser = argparse.ArgumentParser(description="Run SOMA evaluation without modifying upstream source files.")
-    parser.add_argument("--gpu", type=str, default=os.environ.get("CUDA_VISIBLE_DEVICES", "0,1"))
+    parser.add_argument("--gpu", type=str, default=os.environ.get("CUDA_VISIBLE_DEVICES", ""))
     parser.add_argument("--checkpoint", type=str, default=os.path.join(repo_dir, "checkpoints", "best_modelss_ex.pth"))
     parser.add_argument("--data-root", type=str, default=os.path.join(work, "sodata"))
     parser.add_argument("--dino-dir", type=str, default=os.path.join(work, "facebookresearch_dinov2_main"))
     parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--num-workers", type=int, default=2, help="DataLoader workers (2 or 0 recommended for Colab).")
     parser.add_argument("--seed", type=int, default=2025)
     parser.add_argument(
         "--per-dataset",
@@ -29,10 +43,11 @@ def parse_args():
 
 
 def _configure_env(gpu_id):
-    base = os.environ.get("BASE", os.environ.get("SOMA_BASE", "/media/ubuntu/data4t/syx"))
+    base = _default_base_dir()
     work = _default_work_dir()
     torch_home = os.environ.setdefault("TORCH_HOME", os.path.join(work, "torch_hub"))
-    os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+    if str(gpu_id).strip():
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id).strip()
     os.environ.setdefault("CUDA_CACHE_PATH", os.path.join(torch_home, "cuda_cache"))
     os.environ.setdefault("TORCH_EXTENSIONS_DIR", os.path.join(torch_home, "torch_extensions"))
     os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.join(torch_home, "inductor_cache"))
@@ -45,7 +60,8 @@ def _configure_env(gpu_id):
     os.environ.setdefault("TMPDIR", tmp_dir)
     os.environ.setdefault("TEMP", tmp_dir)
     os.environ.setdefault("TMP", tmp_dir)
-    os.environ.setdefault("PYTHONNOUSERSITE", "1")
+    if os.path.isdir("/media/ubuntu/data4t/syx"):
+        os.environ.setdefault("PYTHONNOUSERSITE", "1")
     os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
     for key in (
         "TORCH_HOME",
@@ -120,7 +136,15 @@ def main():
         soma_test.main(test_args)
         return
 
-    from datasets.dataloader import SODataset
+    try:
+        from datasets.dataloader import SODataset
+    except Exception:
+        dl_spec = importlib.util.spec_from_file_location(
+            "soma_local_dataloader", os.path.join(repo_dir, "datasets", "dataloader.py")
+        )
+        dl_mod = importlib.util.module_from_spec(dl_spec)
+        dl_spec.loader.exec_module(dl_mod)
+        SODataset = dl_mod.SODataset
     from models.encoder import Encoder
     from models.matcher import GLAM
 
@@ -147,7 +171,7 @@ def main():
             apply_transform=True,
             dataset_folder=[ds_name],
         )
-        loader = DataLoader(ds, batch_size=args.batch_size, shuffle=False, num_workers=4)
+        loader = DataLoader(ds, batch_size=args.batch_size, shuffle=False, num_workers=max(0, args.num_workers))
         results[ds_name] = soma_test.test_model(encoder, matcher, loader, device)
 
     print("\n===== Per-dataset Average RMSE Summary =====")

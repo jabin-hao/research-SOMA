@@ -1,12 +1,28 @@
 """Zero-source-edit DDP dual-GPU training launcher for SOMA on an isolated server."""
 import argparse
+import contextlib
+import importlib.util
+import math
 import os
+import random
 import sys
 import time
 
 
+def _default_base_dir():
+    for key in ("BASE", "SOMA_BASE"):
+        if os.environ.get(key):
+            return os.environ[key]
+    if os.path.isdir("/media/ubuntu/data4t/syx"):
+        return "/media/ubuntu/data4t/syx"
+    if os.path.isdir("/content"):
+        return "/content/soma_cache"
+    repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(repo_dir, ".soma_cache")
+
+
 def _default_work_dir():
-    base = os.environ.get("BASE", os.environ.get("SOMA_BASE", "/media/ubuntu/data4t/syx"))
+    base = _default_base_dir()
     return os.environ.get("WORK", os.environ.get("SOMA_WORK", os.path.join(base, "soma_work")))
 
 
@@ -14,12 +30,18 @@ def parse_args():
     work = _default_work_dir()
     parser = argparse.ArgumentParser(description="Run SOMA DDP training without modifying upstream source files.")
     parser.add_argument("--per-gpu-batch-size", type=int, default=2)
+    parser.add_argument(
+        "--grad-accum",
+        type=int,
+        default=1,
+        help="Gradient accumulation steps (e.g. --per-gpu-batch-size 1 --grad-accum 4 on single-GPU Colab T4).",
+    )
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--early-stop", type=int, default=15)
     parser.add_argument("--warmup-epochs", type=int, default=5)
     parser.add_argument("--grad-clip", type=float, default=1.0)
-    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--num-workers", type=int, default=2, help="DataLoader workers (2 or 0 recommended for Colab 12.7GB RAM).")
     parser.add_argument("--log-interval", type=int, default=50)
     parser.add_argument("--data-root", type=str, default=os.path.join(work, "sodata"))
     parser.add_argument("--dino-dir", type=str, default=os.path.join(work, "facebookresearch_dinov2_main"))
@@ -29,14 +51,25 @@ def parse_args():
     parser.add_argument("--save-dir", type=str, default="checkpoints")
     parser.add_argument("--val-log", type=str, default="val_loss.txt")
     parser.add_argument("--lr-patience", type=int, default=5)
+    parser.add_argument("--seed", type=int, default=2025)
+    parser.add_argument(
+        "--max-skip-ratio",
+        type=float,
+        default=0.05,
+        help="If more than this fraction of steps in an epoch are skipped (non-finite loss) or val is non-finite, "
+        "exit with code 3 WITHOUT overwriting backup.pth so the launcher can resume from the last good epoch.",
+    )
     return parser.parse_args()
 
 
 def _configure_env():
-    base = os.environ.get("BASE", os.environ.get("SOMA_BASE", "/media/ubuntu/data4t/syx"))
+    base = _default_base_dir()
     work = _default_work_dir()
     torch_home = os.environ.setdefault("TORCH_HOME", os.path.join(work, "torch_hub"))
-    os.environ.setdefault("CUDA_VISIBLE_DEVICES", os.environ.get("SOMA_GPU_ID", "0,1"))
+    if os.environ.get("SOMA_GPU_ID"):
+        os.environ.setdefault("CUDA_VISIBLE_DEVICES", os.environ["SOMA_GPU_ID"])
+    elif os.path.isdir("/media/ubuntu/data4t/syx"):
+        os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0,1")
     os.environ.setdefault("CUDA_CACHE_PATH", os.path.join(torch_home, "cuda_cache"))
     os.environ.setdefault("TORCH_EXTENSIONS_DIR", os.path.join(torch_home, "torch_extensions"))
     os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.join(torch_home, "inductor_cache"))
@@ -49,7 +82,8 @@ def _configure_env():
     os.environ.setdefault("TMPDIR", tmp_dir)
     os.environ.setdefault("TEMP", tmp_dir)
     os.environ.setdefault("TMP", tmp_dir)
-    os.environ.setdefault("PYTHONNOUSERSITE", "1")
+    if os.path.isdir("/media/ubuntu/data4t/syx"):
+        os.environ.setdefault("PYTHONNOUSERSITE", "1")
     os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
     for key in (
         "TORCH_HOME",
@@ -205,7 +239,15 @@ def main():
     from torchvision import transforms
 
     _patch_dinov2_loader(args.dino_dir)
-    from datasets.dataloader import SODataset
+    try:
+        from datasets.dataloader import SODataset
+    except Exception:
+        dl_spec = importlib.util.spec_from_file_location(
+            "soma_local_dataloader", os.path.join(repo_dir, "datasets", "dataloader.py")
+        )
+        dl_mod = importlib.util.module_from_spec(dl_spec)
+        dl_spec.loader.exec_module(dl_mod)
+        SODataset = dl_mod.SODataset
     from models.encoder import Encoder
     from models.loss import flow_loss, rb_loss, uni_loss
     from models.matcher import GLAM
@@ -217,6 +259,11 @@ def main():
 
     world_size, rank, local_rank, device = _init_distributed()
     is_main = rank == 0
+
+    # Same seed on all ranks => identical random init of Encoder/GLAM (DDP also broadcasts rank-0 weights).
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
 
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
@@ -248,9 +295,11 @@ def main():
 
     if is_main:
         gpu_names = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
+        accum_steps = max(1, args.grad_accum)
+        effective_bs = args.per_gpu_batch_size * world_size * accum_steps
         print(
             f"DDP initialized | world_size={world_size} | per_gpu_bs={args.per_gpu_batch_size} "
-            f"| global_bs={args.per_gpu_batch_size * world_size} | amp={args.amp_dtype} "
+            f"| grad_accum={accum_steps} | effective_bs={effective_bs} | amp={args.amp_dtype} "
             f"| safe_loss={args.safe_loss} | save_dir={args.save_dir} | GPUs={gpu_names}",
             flush=True,
         )
@@ -275,6 +324,7 @@ def main():
 
     start_epoch = 0
     best_val_loss = float("inf")
+    best_cmr1 = -1.0
     patience = 0
     checkpoint_path = os.path.join(args.save_dir, "backup.pth")
     best_ckpt_path = os.path.join(args.save_dir, "best_modelss_ex.pth")
@@ -292,6 +342,7 @@ def main():
             scaler.load_state_dict(checkpoint["scaler"])
         start_epoch = checkpoint["epoch"] + 1
         best_val_loss = checkpoint.get("best_val_loss", best_val_loss)
+        best_cmr1 = checkpoint.get("best_cmr1", best_cmr1)
         patience = checkpoint.get("patience", 0)
         if is_main:
             print(f"Resumed from epoch {start_epoch} (best_val_loss={best_val_loss:.4f})", flush=True)
@@ -338,12 +389,13 @@ def main():
         pin_memory=True,
         drop_last=True,
     )
+    val_workers = 0 if args.num_workers <= 0 else max(1, args.num_workers // 2)
     val_loader = DataLoader(
         val_set,
         batch_size=args.per_gpu_batch_size,
         shuffle=False,
         sampler=val_sampler,
-        num_workers=max(1, args.num_workers // 2),
+        num_workers=val_workers,
         pin_memory=True,
         drop_last=True,
     )
@@ -386,14 +438,15 @@ def main():
         total_loss = 0.0
         valid_steps = 0
         skipped_steps = 0
+        accum_steps = max(1, args.grad_accum)
+        accum_count = 0
         epoch_t0 = time.time()
+        optimizer.zero_grad(set_to_none=True)
 
         for step_idx, batch in enumerate(train_loader, start=1):
             sar = batch["sar_transformed"].to(device, non_blocking=True)
             opt = batch["opt_original"].to(device, non_blocking=True)
             gt_flow = batch["warp"].to(device, non_blocking=True).permute(0, 3, 1, 2)
-
-            optimizer.zero_grad(set_to_none=True)
 
             with torch.amp.autocast("cuda", dtype=amp_dtype):
                 output = model(sar, opt)
@@ -455,13 +508,22 @@ def main():
                 if is_main:
                     print(f"[Warning] Epoch {epoch} step {step_idx}: non-finite loss detected, skipping step.", flush=True)
                 optimizer.zero_grad(set_to_none=True)
+                accum_count = 0
                 continue
 
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), args.grad_clip)
-            scaler.step(optimizer)
-            scaler.update()
+            accum_count += 1
+            should_step = (accum_count >= accum_steps) or (step_idx == total_steps)
+            sync_ctx = model.no_sync() if (world_size > 1 and not should_step) else contextlib.nullcontext()
+            with sync_ctx:
+                scaler.scale(loss / accum_steps).backward()
+
+            if should_step:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(raw_model.parameters(), args.grad_clip)
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
+                accum_count = 0
 
             total_loss += loss.item()
             valid_steps += 1
@@ -484,6 +546,24 @@ def main():
             avg_train_loss = total_loss / max(valid_steps, 1)
 
         val_loss, val_cmr1 = _evaluate(model, val_loader, device, world_size, amp_dtype)
+
+        # Guard: never persist a diverged epoch. Exit 3 => launcher resumes from the previous good backup.pth.
+        bad_epoch = (not math.isfinite(val_loss)) or (skipped_steps > args.max_skip_ratio * max(total_steps, 1))
+        if world_size > 1:
+            bad_t = torch.tensor(1 if bad_epoch else 0, dtype=torch.int32, device=device)
+            dist.all_reduce(bad_t, op=dist.ReduceOp.MAX)
+            bad_epoch = bool(bad_t.item())
+        if bad_epoch:
+            if is_main:
+                print(
+                    f"[FATAL] Epoch {epoch}: diverged (val_loss={val_loss}, skipped={skipped_steps}/{total_steps}). "
+                    f"backup.pth NOT overwritten; exiting with code 3 for resume.",
+                    flush=True,
+                )
+            if world_size > 1:
+                dist.destroy_process_group()
+            sys.exit(3)
+
         scheduler.step(val_loss)
 
         stop_flag = False
@@ -498,19 +578,16 @@ def main():
                 flush=True,
             )
 
-            torch.save(
-                {
-                    "epoch": epoch,
-                    "encoder": raw_model.encoder.state_dict(),
-                    "matcher": raw_model.matcher.state_dict(),
-                    "optimizer": optimizer.state_dict(),
-                    "scheduler": scheduler.state_dict(),
-                    "scaler": scaler.state_dict(),
-                    "best_val_loss": best_val_loss,
-                    "patience": patience,
-                },
-                checkpoint_path,
-            )
+            if val_cmr1 > best_cmr1:
+                best_cmr1 = val_cmr1
+                torch.save(
+                    {
+                        "encoder": raw_model.encoder.state_dict(),
+                        "matcher": raw_model.matcher.state_dict(),
+                    },
+                    os.path.join(args.save_dir, "best_cmr1.pth"),
+                )
+                print(f"New best Val CMR@1px={best_cmr1:.2f}% saved to best_cmr1.pth.", flush=True)
 
             if val_loss < best_val_loss:
                 best_val_loss = val_loss
@@ -525,9 +602,28 @@ def main():
                 print(f"New best model saved to {best_ckpt_path}.", flush=True)
             else:
                 patience += 1
-                if patience >= args.early_stop:
+                # --early-stop 0 (or negative) disables early stopping: always train to --epochs.
+                if args.early_stop > 0 and patience >= args.early_stop:
                     print("Early stopping triggered.", flush=True)
                     stop_flag = True
+
+            # Save resume state LAST so best_val_loss/best_cmr1/patience are up to date; write atomically.
+            tmp_path = checkpoint_path + ".tmp"
+            torch.save(
+                {
+                    "epoch": epoch,
+                    "encoder": raw_model.encoder.state_dict(),
+                    "matcher": raw_model.matcher.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                    "scheduler": scheduler.state_dict(),
+                    "scaler": scaler.state_dict(),
+                    "best_val_loss": best_val_loss,
+                    "best_cmr1": best_cmr1,
+                    "patience": patience,
+                },
+                tmp_path,
+            )
+            os.replace(tmp_path, checkpoint_path)
 
         if world_size > 1:
             stop_tensor = torch.tensor(1 if stop_flag else 0, dtype=torch.int32, device=device)
