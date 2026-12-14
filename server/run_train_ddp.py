@@ -48,6 +48,11 @@ def parse_args():
     parser.add_argument("--init-weights", type=str, default="")
     parser.add_argument("--amp-dtype", type=str, choices=["fp16", "bf16", "fp32"], default="fp16")
     parser.add_argument("--safe-loss", action="store_true")
+    parser.add_argument(
+        "--freeze-bn",
+        action="store_true",
+        help="Keep all BatchNorm layers in eval() mode during training to preserve running stats for small-batch fine-tuning.",
+    )
     parser.add_argument("--save-dir", type=str, default="checkpoints")
     parser.add_argument("--val-log", type=str, default="val_loss.txt")
     parser.add_argument("--lr-patience", type=int, default=5)
@@ -305,7 +310,7 @@ def main():
         print(
             f"DDP initialized | world_size={world_size} | per_gpu_bs={args.per_gpu_batch_size} "
             f"| grad_accum={accum_steps} | effective_bs={effective_bs} | amp={args.amp_dtype} "
-            f"| safe_loss={args.safe_loss} | save_dir={args.save_dir} | GPUs={gpu_names}",
+            f"| safe_loss={args.safe_loss} | freeze_bn={args.freeze_bn} | save_dir={args.save_dir} | GPUs={gpu_names}",
             flush=True,
         )
         print(
@@ -410,6 +415,7 @@ def main():
     if loaded_init_weights and start_epoch == 0:
         init_val_loss, init_cmr1 = _evaluate(model, val_loader, device, world_size, amp_dtype)
         best_val_loss = init_val_loss
+        best_cmr1 = init_cmr1
         if is_main:
             with open(args.val_log, "a", encoding="utf-8") as f:
                 f.write(f"Init Baseline | Val Loss: {init_val_loss:.4f} | Val CMR@1px: {init_cmr1:.2f}%\n")
@@ -440,6 +446,10 @@ def main():
             print(f"Epoch {epoch} — LR groups: {lrs} | steps/gpu={total_steps}", flush=True)
 
         model.train()
+        if args.freeze_bn:
+            for m in raw_model.modules():
+                if isinstance(m, torch.nn.modules.batchnorm._BatchNorm):
+                    m.eval()
         total_loss = 0.0
         valid_steps = 0
         skipped_steps = 0
