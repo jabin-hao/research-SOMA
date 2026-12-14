@@ -11,10 +11,10 @@ import time
 def parse_args():
     repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     parser = argparse.ArgumentParser(description="1-minute smoke test for SOMA on Colab Free T4 (16 GB VRAM / ~12.7 GB RAM).")
-    parser.add_argument("--checkpoint", type=str, default="/content/drive/MyDrive/SOMA_Colab/best_epoch38_rmse0.9030.pth")
+    parser.add_argument("--checkpoint", type=str, default="/content/drive/MyDrive/SOMA_workspace/colab_t4/best_epoch38_rmse0.9030.pth")
     parser.add_argument("--data-root", type=str, default="/content/sodata")
     parser.add_argument("--dino-dir", type=str, default="/content/dinov2")
-    parser.add_argument("--save-dir", type=str, default="/content/drive/MyDrive/SOMA_Colab/ckpt_ft1px_fp16")
+    parser.add_argument("--save-dir", type=str, default="/content/drive/MyDrive/SOMA_workspace/colab_t4/ckpt_ft1px_fp16")
     parser.add_argument("--batch-sizes", type=str, default="1,2", help="Comma-separated per-GPU batch sizes to probe.")
     parser.add_argument("--num-workers", type=int, default=2, help="DataLoader workers to probe (2 or 0 recommended on Colab).")
     parser.add_argument("--seed", type=int, default=2025)
