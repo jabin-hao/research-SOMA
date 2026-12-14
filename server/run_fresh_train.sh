@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run 2: from-scratch SOMA training (upstream default distribution: +-20deg, +-50px, scale=1.0),
-# fp16 + safe-loss, full 100 epochs, NO early stopping, auto-resume on divergence/crash.
+# fp32 + safe-loss, full 100 epochs, NO early stopping, auto-resume on divergence/crash.
 # Waits until ALL GPUs have had no heavy compute for IDLE_SECONDS (default 600s = 10 min) before launching.
 # Everything stays under /media/ubuntu/data4t/syx (see env.sh). Upstream source files are NOT modified.
 set -uo pipefail
@@ -43,7 +43,7 @@ gpus_are_idle() {
     return 0
 }
 
-log "Run 2 launcher | save_dir=$REPO_DIR/$SAVE_DIR | epochs=$EPOCHS | early-stop=OFF"
+log "Run 2 launcher | amp=fp32+safe_loss | save_dir=$REPO_DIR/$SAVE_DIR | epochs=$EPOCHS | early-stop=OFF"
 log "Idle rule: all GPUs util<=${MAX_UTIL_PCT}% and mem<=${MAX_USED_MEM_MIB}MiB for ${IDLE_SECONDS}s (${REQUIRED_IDLE_CHECKS} polls x ${POLL_INTERVAL}s)"
 if [ -f "$REPO_DIR/$SAVE_DIR/backup.pth" ]; then
     log "NOTE: $SAVE_DIR/backup.pth exists -> training will RESUME from it (delete the dir for a fresh start)."
@@ -75,7 +75,7 @@ while [ "$attempt" -le "$MAX_RETRIES" ]; do
         --master_port="$MASTER_PORT" \
         --nproc_per_node=2 \
         "$SCRIPT_DIR/run_train_ddp.py" \
-        --amp-dtype fp16 \
+        --amp-dtype fp32 \
         --safe-loss \
         --lr 5e-5 \
         --warmup-epochs 5 \
