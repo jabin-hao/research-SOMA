@@ -11,10 +11,13 @@ cd "$REPO_DIR"
 
 source "$SCRIPT_DIR/env.sh"
 
-CONDA_BASE="$(conda info --base)"
-# shellcheck source=/dev/null
-source "$CONDA_BASE/etc/profile.d/conda.sh"
-conda activate "$CONDA_ENV_PATH"
+if command -v conda >/dev/null 2>&1; then
+    CONDA_BASE="$(conda info --base)"
+    # shellcheck source=/dev/null
+    source "$CONDA_BASE/etc/profile.d/conda.sh"
+    conda activate "$CONDA_ENV_PATH"
+fi
+export PATH="$CONDA_ENV_PATH/bin:$PATH"
 
 POLL_INTERVAL="${POLL_INTERVAL:-30}"
 IDLE_SECONDS="${IDLE_SECONDS:-600}"          # 10 minutes of continuous "no heavy compute"
@@ -44,6 +47,7 @@ gpus_are_idle() {
 }
 
 log "Run 2 launcher | amp=fp32+safe_loss | save_dir=$REPO_DIR/$SAVE_DIR | epochs=$EPOCHS | early-stop=OFF"
+log "Binaries: python=$(command -v python) | torchrun=$(command -v torchrun)"
 log "Idle rule: all GPUs util<=${MAX_UTIL_PCT}% and mem<=${MAX_USED_MEM_MIB}MiB for ${IDLE_SECONDS}s (${REQUIRED_IDLE_CHECKS} polls x ${POLL_INTERVAL}s)"
 if [ -f "$REPO_DIR/$SAVE_DIR/backup.pth" ]; then
     log "NOTE: $SAVE_DIR/backup.pth exists -> training will RESUME from it (delete the dir for a fresh start)."
