@@ -13,8 +13,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from models.backbones import ResNet50
-from models.encoder import FGE
+from src.models.components import ResNet50, FGE
 
 
 class VFMStudentAdapter(nn.Module):
@@ -46,7 +45,7 @@ class ModalityBranchEncoder(nn.Module):
     def __init__(self, resnet_attr, use_student_vfm=True, student_hidden_dim=512, freeze_bn=True):
         super().__init__()
         # Keep attribute name resnet_opt / resnet_sar compatible with Ep.9 anchor checkpoints
-        backbone = ResNet50(pretrained=False, freeze_bn=freeze_bn)
+        backbone = ResNet50(weights=None, freeze_bn=freeze_bn)
         setattr(self, resnet_attr, backbone)
         self._resnet_attr = resnet_attr
 

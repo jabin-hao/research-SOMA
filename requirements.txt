@@ -1,0 +1,12 @@
+# Core DL & Vision (install CUDA PyTorch build via --index-url https://download.pytorch.org/whl/cu121)
+torch>=2.2.0
+torchvision>=0.17.0
+numpy>=1.24.0
+pillow>=10.0.0
+opencv-python-headless>=4.8.0
+kornia>=0.7.0
+
+# Meta Hydra Configuration & Experiment Tracking
+hydra-core>=1.3.2
+omegaconf>=2.3.0
+tensorboard>=2.14.0

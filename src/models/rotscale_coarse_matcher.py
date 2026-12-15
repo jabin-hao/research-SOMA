@@ -14,7 +14,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from models.matcher import compose_theta
+from src.models.components import compose_theta
 
 
 def analytic_weighted_procrustes_2d(src_pts, dst_pts, weights, scale_min=0.5, scale_max=2.0, eps=1e-6):

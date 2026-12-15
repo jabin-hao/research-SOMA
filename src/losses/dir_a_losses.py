@@ -12,7 +12,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from models.loss import rb_loss
+def rb_loss(pred, target, alpha=0.5, eps=1e-6):
+    """Robust Charbonnier loss."""
+    diff = pred - target
+    return torch.pow(diff * diff + eps * eps, alpha).mean()
 
 
 def safe_flow_loss(pred_flow, gt_flow, certainty=None, eps=1e-8):
