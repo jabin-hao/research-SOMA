@@ -22,7 +22,7 @@ from src.datasets.rotscale_so_dataset import (
     pixel_affine_to_normalized_theta,
     compute_flow_and_theta,
 )
-from src.losses.dir_a_losses import loss_factory
+from src.losses.dir_a_losses import DirACombinedLoss, loss_factory
 from src.models.arch_factory import model_factory
 from src.models.dir_a_soma import theta_to_flow_aligned
 from src.models.rotscale_coarse_matcher import analytic_weighted_procrustes_2d
@@ -64,7 +64,38 @@ def _run_procrustes_oracle_check(device):
 
     assert max_theta_err < 1e-4, f"Procrustes recovery error too high: {max_theta_err}"
     assert max_flow_err < 1e-3, f"theta_gt <-> warp convention mismatch: {max_flow_err}"
-    print(f"[Check 1/4 PASS] Oracle Procrustes (+/-90 deg, s=0.8..1.2): max_theta_err={max_theta_err:.2e}, max_flow_err={max_flow_err:.2e} px")
+
+    # Verify dense Dual-Softmax correspondence loss reaches ~0 on oracle peak matrix & corr_norm Procrustes recovers theta_gt
+    gh = gw = 16
+    xs_g = torch.linspace(-1.0 + 1.0 / gw, 1.0 - 1.0 / gw, gw, device=device)
+    ys_g = torch.linspace(-1.0 + 1.0 / gh, 1.0 - 1.0 / gh, gh, device=device)
+    gy_g, gx_g = torch.meshgrid(ys_g, xs_g, indexing="ij")
+    grid_pts = torch.stack([gx_g, gy_g], dim=-1).reshape(1, -1, 2)
+    grid_h = torch.cat([grid_pts, torch.ones_like(grid_pts[..., :1])], dim=-1)
+
+    M_mid = cv2.getRotationMatrix2D((w // 2, h // 2), 35.0, 1.1)
+    _, theta_mid = compute_flow_and_theta(h, w, M_mid)
+    theta_mid = theta_mid.unsqueeze(0).to(device)
+    dst_mid = torch.bmm(grid_h, theta_mid.transpose(1, 2))
+    dist_sq = ((dst_mid.unsqueeze(2) - grid_pts.unsqueeze(1)) ** 2).sum(dim=-1)
+    sim_oracle = -dist_sq / 1e-5  # sharp peak at ground-truth coordinate
+    corr_loss_oracle = DirACombinedLoss._coarse_corr_loss(sim_oracle, (gh, gw, gh, gw), theta_mid).item()
+    assert corr_loss_oracle < 1e-3, f"Oracle _coarse_corr_loss too high: {corr_loss_oracle}"
+
+    p12 = torch.softmax(sim_oracle, dim=-1)
+    p21 = torch.softmax(sim_oracle, dim=-2)
+    cp = p12 * p21
+    w_cp = cp.sum(dim=-1)
+    c_norm = cp / w_cp.unsqueeze(-1).clamp(min=1e-8)
+    dst_cp = torch.bmm(c_norm, grid_pts)
+    theta_cp = analytic_weighted_procrustes_2d(grid_pts, dst_cp, w_cp)
+    cp_err = (theta_cp - theta_mid).abs().max().item()
+    assert cp_err < 0.05, f"corr_norm Procrustes error too high: {cp_err}"
+
+    print(
+        f"[Check 1/4 PASS] Oracle Procrustes (+/-90 deg, s=0.8..1.2): max_theta_err={max_theta_err:.2e}, "
+        f"max_flow_err={max_flow_err:.2e} px | oracle_corr_nll={corr_loss_oracle:.2e} | cp_err={cp_err:.2e}"
+    )
 
 
 @hydra.main(version_base=None, config_path="config", config_name="config_smoke_3050")
@@ -139,11 +170,41 @@ def main(cfg):
         optimizer.step()
         ema.update(model)
 
+        corr_val = metrics["coarse_corr_loss"].item() if "coarse_corr_loss" in metrics else 0.0
         print(
             f"  step {step}/{cfg.smoke.num_steps} | total={metrics['total_loss'].item():.4f} | "
             f"warp_rmse={metrics['warp_rmse'].item():.4f} | coarse_loss={metrics['coarse_theta_loss'].item():.4f} | "
-            f"grad_norm={grad_norm.item():.3f}"
+            f"corr_loss={corr_val:.4f} | grad_norm={grad_norm.item():.3f}"
         )
+
+    assert ema.updates == int(cfg.smoke.num_steps), f"Unexpected ema.updates={ema.updates}"
+
+    # Verify Stage-1 anchor freeze: clearing warm grads leaves anchor weights bitwise unchanged while new params update
+    new_params = []
+    warm_params = []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if ("vfm_student" in name) or ("coarse_matcher" in name):
+            new_params.append(p)
+        else:
+            warm_params.append(p)
+    warm_snap = [p.detach().clone() for p in warm_params]
+    new_snap = [p.detach().clone() for p in new_params]
+
+    optimizer.zero_grad(set_to_none=True)
+    out_frz = model(sar, opt, return_distill=False)
+    loss_frz, _ = criterion(out_frz, gt_flow, theta_gt=theta_gt)
+    loss_frz.backward()
+    for p in warm_params:
+        p.grad = None
+    torch.nn.utils.clip_grad_norm_(new_params, 1.0)
+    optimizer.step()
+
+    warm_changed = any(not torch.equal(p.detach(), ref) for p, ref in zip(warm_params, warm_snap))
+    new_changed = any(not torch.equal(p.detach(), ref) for p, ref in zip(new_params, new_snap))
+    assert not warm_changed, "Frozen anchor weights mutated when grad was cleared!"
+    assert new_changed, "New student/coarse weights did not update during Stage 1!"
 
     # Verify EMA apply/restore + atomic checkpoint save/reload
     with ema.average_parameters(model):
@@ -162,9 +223,12 @@ def main(cfg):
         },
         ckpt_path,
     )
+    ema.updates = 0
     state_vars = {"epoch": -1}
     ok = restart_from_checkpoint(ckpt_path, run_variables=state_vars, model=model, ema=ema, optimizer=optimizer)
-    assert ok and state_vars["epoch"] == 0
+    assert ok and state_vars["epoch"] == 0 and ema.updates == int(cfg.smoke.num_steps), (
+        f"Checkpoint reload failed: ok={ok}, epoch={state_vars['epoch']}, ema.updates={ema.updates}"
+    )
 
     if torch.cuda.is_available():
         peak_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2)

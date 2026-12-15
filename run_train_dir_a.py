@@ -76,6 +76,29 @@ def _evaluate(model, val_loader, device, world_size, amp_dtype):
     return stats[0].item() / denom, 100.0 * stats[1].item() / denom
 
 
+def _partition_params(raw_model, cfg):
+    """Split trainable parameters into newly initialized modules vs warm-started anchor weights."""
+    new_params, warm_matcher_params, warm_encoder_params = [], [], []
+    use_student = bool(cfg.model.use_student_vfm)
+    use_rotscale = bool(cfg.model.use_rotscale_coarse)
+    for name, p in raw_model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if (use_student and "vfm_student" in name) or (use_rotscale and "coarse_matcher" in name):
+            new_params.append(p)
+        elif name.startswith("matcher."):
+            warm_matcher_params.append(p)
+        else:
+            warm_encoder_params.append(p)
+    return new_params, warm_matcher_params, warm_encoder_params
+
+
+def _set_stage_lrs(optimizer, target_lrs, ramp=1.0):
+    for pg in optimizer.param_groups:
+        name = pg.get("name", "")
+        pg["lr"] = float(target_lrs.get(name, 0.0)) * float(ramp)
+
+
 @hydra.main(version_base=None, config_path="config", config_name="config_train_dir_a")
 def main(cfg):
     output_dir = get_cwd()
@@ -104,8 +127,10 @@ def main(cfg):
 
     checkpoint_path = os.path.join(output_dir, "backup.pth")
     best_ckpt_path = os.path.join(output_dir, "best_model.pth")
+    anchor_loaded = False
     if not os.path.isfile(checkpoint_path) and cfg.paths.anchor_ckpt and os.path.isfile(cfg.paths.anchor_ckpt):
         base_model.load_soma_anchor_weights(cfg.paths.anchor_ckpt)
+        anchor_loaded = True
 
     model = (
         DDP(base_model, device_ids=[local_rank], output_device=local_rank, find_unused_parameters=True)
@@ -113,20 +138,34 @@ def main(cfg):
     )
     raw_model = model.module if world_size > 1 else base_model
 
-    optimizer = torch.optim.AdamW(
-        [
-            {"params": raw_model.matcher.parameters(), "lr": float(cfg.optim.lr)},
-            {"params": raw_model.encoder.parameters(), "lr": float(cfg.optim.lr) * float(cfg.optim.encoder_lr_scale)},
-        ],
-        weight_decay=float(cfg.optim.weight_decay),
-    )
+    new_params, warm_matcher_params, warm_encoder_params = _partition_params(raw_model, cfg)
+    stage2_targets = {
+        "new": float(cfg.optim.lr),
+        "warm_matcher": float(cfg.optim.get("warm_matcher_lr", 1.0e-5)),
+        "warm_encoder": float(cfg.optim.get("warm_encoder_lr", 5.0e-6)),
+    }
+    param_groups = []
+    if new_params:
+        param_groups.append({"name": "new", "params": new_params, "lr": stage2_targets["new"]})
+    if warm_matcher_params:
+        param_groups.append({"name": "warm_matcher", "params": warm_matcher_params, "lr": stage2_targets["warm_matcher"]})
+    if warm_encoder_params:
+        param_groups.append({"name": "warm_encoder", "params": warm_encoder_params, "lr": stage2_targets["warm_encoder"]})
+
+    optimizer = torch.optim.AdamW(param_groups, weight_decay=float(cfg.optim.weight_decay))
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="min", factor=0.5, patience=int(cfg.optim.lr_patience)
     )
     ema = ModelEMA(raw_model, decay=float(cfg.optim.ema_decay))
-    base_lrs = [pg["lr"] for pg in optimizer.param_groups]
 
-    run_vars = {"epoch": -1, "best_val_loss": float("inf"), "best_cmr1": -1.0, "patience": 0}
+    run_vars = {
+        "epoch": -1,
+        "best_val_loss": float("inf"),
+        "best_cmr1": -1.0,
+        "patience": 0,
+        "opt_step": 0,
+        "anchor_loaded": anchor_loaded,
+    }
     resumed = restart_from_checkpoint(
         checkpoint_path,
         run_variables=run_vars,
@@ -141,6 +180,19 @@ def main(cfg):
     best_val_loss = float(run_vars["best_val_loss"])
     best_cmr1 = float(run_vars["best_cmr1"])
     patience = int(run_vars["patience"])
+    opt_step = int(run_vars["opt_step"])
+    anchor_loaded = bool(run_vars["anchor_loaded"] or (cfg.paths.anchor_ckpt and os.path.isfile(cfg.paths.anchor_ckpt)))
+
+    freeze_anchor_epochs = int(cfg.optim.get("freeze_anchor_epochs", 2))
+    use_stage1 = anchor_loaded and (len(new_params) > 0) and (freeze_anchor_epochs > 0)
+    new_lr_stage1 = float(cfg.optim.get("new_lr_stage1", 2.0e-4))
+    warmup_steps = int(cfg.optim.get("warmup_steps", 100))
+    if is_main:
+        logger.info(
+            "Param groups | new=%d warm_matcher=%d warm_encoder=%d | use_stage1=%s (freeze_epochs=%d, stage1_lr=%.1e)",
+            len(new_params), len(warm_matcher_params), len(warm_encoder_params),
+            use_stage1, freeze_anchor_epochs, new_lr_stage1,
+        )
 
     train_set = RotScaleSODataset(
         root=cfg.paths.data_root,
@@ -183,17 +235,23 @@ def main(cfg):
     total_steps = len(train_loader)
     accum_steps = max(1, int(cfg.data.grad_accum))
 
+    stage1_targets = {"new": new_lr_stage1, "warm_matcher": 0.0, "warm_encoder": 0.0}
+    transition_epoch = freeze_anchor_epochs if use_stage1 else 0
+
     for epoch in range(start_epoch, int(cfg.optim.epochs)):
         if train_sampler is not None:
             train_sampler.set_epoch(epoch)
-        if epoch < int(cfg.optim.warmup_epochs):
-            factor = float(epoch + 1) / max(1, int(cfg.optim.warmup_epochs))
-            for b_lr, pg in zip(base_lrs, optimizer.param_groups):
-                pg["lr"] = b_lr * factor
+
+        freeze_now = use_stage1 and (epoch < freeze_anchor_epochs)
+        is_stage2_transition = (epoch == transition_epoch)
+        if is_main:
+            mode_tag = "STAGE1(freeze anchor)" if freeze_now else "STAGE2(joint fine-tune)"
+            print(f"=== Epoch {epoch} | {mode_tag} ===", flush=True)
 
         model.train()
         optimizer.zero_grad(set_to_none=True)
         accum_count = 0
+        ep_opt_steps = 0
         running_loss = 0.0
         valid_steps = 0
         t0 = time.time()
@@ -220,8 +278,22 @@ def main(cfg):
                 scaler.scale(loss / accum_steps).backward()
 
             if should_step:
+                opt_step += 1
+                ep_opt_steps += 1
+                if freeze_now:
+                    ramp = min(1.0, float(opt_step) / max(1, warmup_steps)) if warmup_steps > 0 else 1.0
+                    _set_stage_lrs(optimizer, stage1_targets, ramp=ramp)
+                    for p in warm_matcher_params:
+                        p.grad = None
+                    for p in warm_encoder_params:
+                        p.grad = None
+                elif is_stage2_transition and (warmup_steps <= 0 or ep_opt_steps <= warmup_steps):
+                    ramp = min(1.0, float(ep_opt_steps) / max(1, warmup_steps)) if warmup_steps > 0 else 1.0
+                    _set_stage_lrs(optimizer, stage2_targets, ramp=ramp)
+
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(raw_model.parameters(), float(cfg.optim.grad_clip))
+                clip_targets = new_params if freeze_now else raw_model.parameters()
+                torch.nn.utils.clip_grad_norm_(clip_targets, float(cfg.optim.grad_clip))
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
@@ -233,40 +305,74 @@ def main(cfg):
             if is_main and (step_idx == 1 or step_idx % int(cfg.optim.log_interval) == 0 or step_idx == total_steps):
                 sec_it = (time.time() - t0) / step_idx
                 eta_m = sec_it * (total_steps - step_idx) / 60.0
+                parts = [f"warp={metrics['warp_rmse'].item():.4f}"]
+                if "coarse_theta_loss" in metrics:
+                    parts.append(f"coarse={metrics['coarse_theta_loss'].item():.4f}")
+                if "coarse_corr_loss" in metrics:
+                    parts.append(f"corr={metrics['coarse_corr_loss'].item():.4f}")
+                if "distill_loss" in metrics:
+                    parts.append(f"distill={metrics['distill_loss'].item():.4f}")
+                parts.append(f"total={loss.item():.4f}")
                 print(
-                    f"Epoch {epoch} [{step_idx}/{total_steps}] ({sec_it:.2f}s/it, ETA {eta_m:.1f}m) "
-                    f"warp={metrics['warp_rmse'].item():.4f} total={loss.item():.4f}",
+                    f"Epoch {epoch} [{step_idx}/{total_steps}] ({sec_it:.2f}s/it, ETA {eta_m:.1f}m) " + " ".join(parts),
                     flush=True,
                 )
 
         avg_train = running_loss / max(valid_steps, 1)
+        live_rmse, live_cmr1 = _evaluate(model, val_loader, device, world_size, amp_dtype)
         with ema.average_parameters(raw_model):
-            val_loss, val_cmr1 = _evaluate(model, val_loader, device, world_size, amp_dtype)
+            ema_rmse, ema_cmr1 = _evaluate(model, val_loader, device, world_size, amp_dtype)
 
-        scheduler.step(val_loss)
+        use_ema_rmse = ema_rmse <= live_rmse
+        use_ema_cmr1 = ema_cmr1 >= live_cmr1
+        eval_rmse = ema_rmse if use_ema_rmse else live_rmse
+        eval_cmr1 = ema_cmr1 if use_ema_cmr1 else live_cmr1
+
+        if not freeze_now:
+            scheduler.step(eval_rmse)
+
+        improved_cmr1 = eval_cmr1 > best_cmr1
+        if improved_cmr1:
+            best_cmr1 = eval_cmr1
+
+        improved_rmse = eval_rmse < best_val_loss
+        if improved_rmse:
+            best_val_loss = eval_rmse
+            patience = 0
+        elif not freeze_now:
+            patience += 1
+
         if is_main:
             ep_min = (time.time() - t0) / 60.0
             print(
                 f"Epoch {epoch} finished in {ep_min:.1f}m | Train={avg_train:.4f} | "
-                f"Val RMSE={val_loss:.4f} | Val CMR@1px={val_cmr1:.2f}%",
+                f"Live Val RMSE={live_rmse:.4f} CMR@1px={live_cmr1:.2f}% | "
+                f"EMA Val RMSE={ema_rmse:.4f} CMR@1px={ema_cmr1:.2f}%",
                 flush=True,
             )
             if writer is not None:
                 writer.add_scalar("train/loss", avg_train, epoch)
-                writer.add_scalar("val/rmse", val_loss, epoch)
-                writer.add_scalar("val/cmr1", val_cmr1, epoch)
+                writer.add_scalar("val/live_rmse", live_rmse, epoch)
+                writer.add_scalar("val/live_cmr1", live_cmr1, epoch)
+                writer.add_scalar("val/ema_rmse", ema_rmse, epoch)
+                writer.add_scalar("val/ema_cmr1", ema_cmr1, epoch)
 
-            if val_cmr1 > best_cmr1:
-                best_cmr1 = val_cmr1
-                with ema.average_parameters(raw_model):
-                    save_checkpoint({"model": raw_model.state_dict(), "epoch": epoch, "val_cmr1": best_cmr1}, os.path.join(output_dir, "best_cmr1.pth"))
-            if val_loss < best_val_loss:
-                best_val_loss = val_loss
-                patience = 0
-                with ema.average_parameters(raw_model):
-                    save_checkpoint({"model": raw_model.state_dict(), "epoch": epoch, "val_loss": best_val_loss}, best_ckpt_path)
-            else:
-                patience += 1
+            if improved_cmr1:
+                cmr1_src = "ema" if use_ema_cmr1 else "live"
+                ctx = ema.average_parameters(raw_model) if use_ema_cmr1 else contextlib.nullcontext()
+                with ctx:
+                    save_checkpoint(
+                        {"model": raw_model.state_dict(), "epoch": epoch, "val_cmr1": best_cmr1, "source": cmr1_src},
+                        os.path.join(output_dir, "best_cmr1.pth"),
+                    )
+            if improved_rmse:
+                rmse_src = "ema" if use_ema_rmse else "live"
+                ctx = ema.average_parameters(raw_model) if use_ema_rmse else contextlib.nullcontext()
+                with ctx:
+                    save_checkpoint(
+                        {"model": raw_model.state_dict(), "epoch": epoch, "val_loss": best_val_loss, "source": rmse_src},
+                        best_ckpt_path,
+                    )
 
             save_checkpoint(
                 {
@@ -279,11 +385,18 @@ def main(cfg):
                     "best_val_loss": best_val_loss,
                     "best_cmr1": best_cmr1,
                     "patience": patience,
+                    "opt_step": opt_step,
+                    "anchor_loaded": anchor_loaded,
                 },
                 checkpoint_path,
             )
             if (epoch + 1) % int(cfg.optim.checkpoint_freq) == 0:
                 shutil.copyfile(checkpoint_path, os.path.join(output_dir, f"backup_ep{epoch}.pth"))
+
+        if (not freeze_now) and patience >= int(cfg.optim.early_stop):
+            if is_main:
+                print(f"[EarlyStop] No RMSE improvement for {patience} Stage-2 epochs. Stopping.", flush=True)
+            break
 
     if writer is not None:
         writer.close()

@@ -9,24 +9,26 @@ class ModelEMA:
 
     def __init__(self, model, decay=0.999):
         self.decay = float(decay)
+        self.updates = 0
         self.shadow = {}
         self.backup = {}
         self._init_shadow(model)
 
     def _init_shadow(self, model):
         for name, param in model.named_parameters():
-            if param.requires_grad and param.is_floating_point():
+            if param.is_floating_point():
                 self.shadow[name] = param.detach().clone()
 
     @torch.no_grad()
     def update(self, model):
         if self.decay <= 0.0:
             return
-        d = self.decay
+        self.updates += 1
+        d = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
         for name, param in model.named_parameters():
             if name in self.shadow:
                 self.shadow[name].mul_(d).add_(param.detach(), alpha=1.0 - d)
-            elif param.requires_grad and param.is_floating_point():
+            elif param.is_floating_point():
                 self.shadow[name] = param.detach().clone()
 
     @torch.no_grad()
@@ -59,11 +61,13 @@ class ModelEMA:
     def state_dict(self):
         return {
             "decay": self.decay,
+            "updates": self.updates,
             "shadow": {k: v.cpu() for k, v in self.shadow.items()},
         }
 
     def load_state_dict(self, state, device=None):
         self.decay = float(state.get("decay", self.decay))
+        self.updates = int(state.get("updates", 0))
         loaded = state.get("shadow", {})
         for k, v in loaded.items():
             if k in self.shadow:

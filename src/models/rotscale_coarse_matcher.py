@@ -138,7 +138,8 @@ class RotScaleCoarseMatcher(nn.Module):
         dst_grid = self._normalized_coords(h2, w2, feat2.device, torch.float32).unsqueeze(0).expand(b, -1, -1)
 
         weights = corr_prob.sum(dim=-1)  # [B, N1], high when match is crisp & mutual
-        dst_pts = torch.bmm(prob_1to2, dst_grid)  # [B, N1, 2] soft target location
+        corr_norm = corr_prob / weights.unsqueeze(-1).clamp(min=1e-8)
+        dst_pts = torch.bmm(corr_norm, dst_grid)  # [B, N1, 2] reciprocal-weighted target location
 
         theta_sim = analytic_weighted_procrustes_2d(
             src_pts, dst_pts, weights,
@@ -156,5 +157,6 @@ class RotScaleCoarseMatcher(nn.Module):
         theta_final = compose_theta(theta_sim, theta_res)
 
         if self.return_aux:
-            return theta_final, theta_sim
+            corr_aux = {"sim": sim, "h1": h1, "w1": w1, "h2": h2, "w2": w2} if self.training else None
+            return theta_final, theta_sim, corr_aux
         return theta_final

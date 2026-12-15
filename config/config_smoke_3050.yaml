@@ -14,7 +14,7 @@ model:
   student_hidden_dim: 512
   coarse_reduce_dim: 512
   corr_dim: 256
-  corr_temperature: 0.1
+  corr_temperature: 0.07
 
 loss:
   warp_weight: 1.0
@@ -22,8 +22,9 @@ loss:
   uni_weight: 0.1
   delta_weight: 0.1
   certainty_weight: 0.1
-  distill_weight: 0.5
-  coarse_theta_weight: 0.5
+  distill_weight: 2.0
+  coarse_theta_weight: 5.0
+  coarse_corr_weight: 2.0
   distill_l2_weight: 0.1
 
 smoke:

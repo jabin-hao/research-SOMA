@@ -60,6 +60,7 @@ class DirACombinedLoss(nn.Module):
         certainty_weight=0.1,
         distill_weight=0.5,
         coarse_theta_weight=0.5,
+        coarse_corr_weight=2.0,
         distill_l2_weight=0.1,
     ):
         super().__init__()
@@ -70,6 +71,7 @@ class DirACombinedLoss(nn.Module):
         self.certainty_weight = float(certainty_weight)
         self.distill_weight = float(distill_weight)
         self.coarse_theta_weight = float(coarse_theta_weight)
+        self.coarse_corr_weight = float(coarse_corr_weight)
         self.distill_l2_weight = float(distill_l2_weight)
 
     @staticmethod
@@ -79,6 +81,52 @@ class DirACombinedLoss(nn.Module):
         cos_loss = (1.0 - F.cosine_similarity(s_norm, t_norm, dim=1)).mean()
         mse_loss = F.mse_loss(s_norm, t_norm)
         return cos_loss + l2_weight * mse_loss
+
+    @staticmethod
+    def _coarse_corr_loss(sim, coarse_hw, theta_gt):
+        """Bidirectional Dual-Softmax NLL supervision on 4D coarse similarity matrix."""
+        b = sim.shape[0]
+        h1, w1, h2, w2 = coarse_hw
+        device = sim.device
+
+        def _grid(h, w):
+            xs = torch.linspace(-1.0 + 1.0 / w, 1.0 - 1.0 / w, w, device=device, dtype=torch.float32)
+            ys = torch.linspace(-1.0 + 1.0 / h, 1.0 - 1.0 / h, h, device=device, dtype=torch.float32)
+            gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+            return torch.stack([gx, gy], dim=-1).reshape(1, -1, 2).expand(b, -1, -1)
+
+        src = _grid(h1, w1)
+        dst = _grid(h2, w2)
+        src_h = torch.cat([src, torch.ones_like(src[..., :1])], dim=-1)
+        dst_h = torch.cat([dst, torch.ones_like(dst[..., :1])], dim=-1)
+
+        theta_f = theta_gt.float()
+        dst_gt = torch.bmm(src_h, theta_f.transpose(1, 2))  # [B, N1, 2]
+        gx2 = ((dst_gt[..., 0] + 1.0) * w2 - 1.0) * 0.5
+        gy2 = ((dst_gt[..., 1] + 1.0) * h2 - 1.0) * 0.5
+        valid_12 = (gx2 >= -0.5) & (gx2 <= (w2 - 0.5)) & (gy2 >= -0.5) & (gy2 <= (h2 - 0.5))
+        target_12 = gy2.round().long().clamp(0, h2 - 1) * w2 + gx2.round().long().clamp(0, w2 - 1)
+
+        sim_f = sim.float()
+        log_p12 = F.log_softmax(sim_f, dim=-1)
+        matched_12 = log_p12.gather(dim=-1, index=target_12.unsqueeze(-1)).squeeze(-1)
+        loss_12 = -matched_12[valid_12].mean() if valid_12.any() else (sim_f.sum() * 0.0)
+
+        bottom = torch.tensor([0.0, 0.0, 1.0], device=device, dtype=torch.float64).view(1, 1, 3).expand(b, -1, -1)
+        theta_h = torch.cat([theta_gt.double(), bottom], dim=1)
+        theta_inv = torch.linalg.inv(theta_h)[:, :2, :].float()
+
+        src_gt = torch.bmm(dst_h, theta_inv.transpose(1, 2))  # [B, N2, 2]
+        gx1 = ((src_gt[..., 0] + 1.0) * w1 - 1.0) * 0.5
+        gy1 = ((src_gt[..., 1] + 1.0) * h1 - 1.0) * 0.5
+        valid_21 = (gx1 >= -0.5) & (gx1 <= (w1 - 0.5)) & (gy1 >= -0.5) & (gy1 <= (h1 - 0.5))
+        target_21 = gy1.round().long().clamp(0, h1 - 1) * w1 + gx1.round().long().clamp(0, w1 - 1)
+
+        log_p21 = F.log_softmax(sim_f, dim=-2)
+        matched_21 = log_p21.gather(dim=-2, index=target_21.unsqueeze(-2)).squeeze(-2)
+        loss_21 = -matched_21[valid_21].mean() if valid_21.any() else (sim_f.sum() * 0.0)
+
+        return 0.5 * (loss_12 + loss_21)
 
     def forward(self, output, gt_flow, theta_gt=None):
         gt_flow = gt_flow.float()
@@ -137,6 +185,11 @@ class DirACombinedLoss(nn.Module):
             total = total + self.coarse_theta_weight * c_loss
             metrics["coarse_theta_loss"] = c_loss.detach()
 
+        if self.coarse_corr_weight > 0.0 and theta_gt is not None and "coarse_sim" in output and "coarse_hw" in output:
+            corr_loss = self._coarse_corr_loss(output["coarse_sim"], output["coarse_hw"], theta_gt)
+            total = total + self.coarse_corr_weight * corr_loss
+            metrics["coarse_corr_loss"] = corr_loss.detach()
+
         if self.distill_weight > 0.0 and "student_16_sar" in output and "teacher_16_sar" in output:
             d_sar = self._feature_distill_loss(
                 output["student_16_sar"], output["teacher_16_sar"], self.distill_l2_weight
@@ -162,5 +215,6 @@ def loss_factory(loss_cfg):
         certainty_weight=float(loss_cfg.get("certainty_weight", 0.1)),
         distill_weight=float(loss_cfg.get("distill_weight", 0.5)),
         coarse_theta_weight=float(loss_cfg.get("coarse_theta_weight", 0.5)),
+        coarse_corr_weight=float(loss_cfg.get("coarse_corr_weight", 2.0)),
         distill_l2_weight=float(loss_cfg.get("distill_l2_weight", 0.1)),
     )

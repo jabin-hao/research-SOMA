@@ -88,10 +88,11 @@ class DirAGLAM(nn.Module):
         feat2_coarse = torch.cat([f2_16, f2_32], dim=1)
 
         if self.use_rotscale_coarse:
-            theta, theta_sim = self.coarse_matcher(feat1_coarse, feat2_coarse)
+            theta, theta_sim, corr_aux = self.coarse_matcher(feat1_coarse, feat2_coarse)
         else:
             theta = self.coarse_matcher(feat1_coarse, feat2_coarse)
             theta_sim = theta
+            corr_aux = None
 
         _, _, h1, w1 = feats1["1"].shape
         _, _, h2, w2 = feats1["2"].shape
@@ -121,7 +122,7 @@ class DirAGLAM(nn.Module):
         fine_flow = delta_flow_1 + computed_flow_2
         cer = cer2 + cer1
 
-        return {
+        out_dict = {
             "coarse_theta": theta,
             "coarse_theta_sim": theta_sim,
             "flow_8_pred": pred_flow_8,
@@ -137,6 +138,10 @@ class DirAGLAM(nn.Module):
             "flow_2": flow_2,
             "flow_1": computed_flow_2,
         }
+        if corr_aux is not None:
+            out_dict["coarse_sim"] = corr_aux["sim"]
+            out_dict["coarse_hw"] = (corr_aux["h1"], corr_aux["w1"], corr_aux["h2"], corr_aux["w2"])
+        return out_dict
 
 
 class DirASOMA(nn.Module):

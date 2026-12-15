@@ -36,7 +36,7 @@ model:
   student_hidden_dim: 512
   coarse_reduce_dim: 512
   corr_dim: 256
-  corr_temperature: 0.1
+  corr_temperature: 0.07
 
 loss:
   warp_weight: 1.0
@@ -44,18 +44,22 @@ loss:
   uni_weight: 0.1
   delta_weight: 0.1
   certainty_weight: 0.1
-  distill_weight: 0.5                              # VFM Student <-> Teacher (Cosine + L2) 蒸馏权重
-  coarse_theta_weight: 0.5                         # 显式仿射参数 Smooth-L1 监督权重
+  distill_weight: 2.0                              # VFM Student <-> Teacher (Cosine + L2) 蒸馏权重
+  coarse_theta_weight: 5.0                         # 显式仿射参数 Smooth-L1 监督权重
+  coarse_corr_weight: 2.0                          # Dual-Softmax 4D 全局相关性逐点 NLL 监督权重
   distill_l2_weight: 0.1
 
 optim:
   epochs: 30
-  lr: 5.0e-5
-  encoder_lr_scale: 0.5                            # 编码器与 Student Adapter 使用 0.5x lr
+  freeze_anchor_epochs: 2                          # Stage 1 (Ep.0-1): 冻结 Ep.9 骨干与精修头，专训 Student + CoarseMatcher
+  new_lr_stage1: 2.0e-4                            # Stage 1 新模块高学习率快速对齐
+  lr: 5.0e-5                                       # Stage 2 新模块 (vfm_student + coarse_matcher) 学习率
+  warm_matcher_lr: 1.0e-5                          # Stage 2 Ep.9 精修头与降维层学习率
+  warm_encoder_lr: 5.0e-6                          # Stage 2 Ep.9 ResNet50 + FGE 学习率
+  warmup_steps: 100                                # Stage 1 开局与 Stage 2 解冻过渡步数线性 warmup
   weight_decay: 1.0e-4
-  warmup_epochs: 3
-  lr_patience: 5
-  early_stop: 12
+  lr_patience: 4
+  early_stop: 10
   grad_clip: 1.0
   amp_dtype: "fp32"                                # 推荐 fp32（完全规避 fp16 溢出与 bf16 7-bit 量化上限）
   ema_decay: 0.999                                 # 0.0 表示禁用 EMA
