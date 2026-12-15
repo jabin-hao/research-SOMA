@@ -1,0 +1,67 @@
+# ==============================================================================
+# SOMA Direction A 训练配置文件（Hydra + LTFormer 风格）
+# 核心特性：
+#   1. 训练期 VFM 蒸馏（轻量 Student Adapter 对齐冻结 DINOv2，推理期移除 304M DINOv2）
+#   2. 粗尺度旋转/尺度显式解耦（Dual-Softmax 全局相关 + 可微 2D Weighted Procrustes）
+#   3. 模型权重 EMA (decay=0.999) + 小 batch 冻结 BN (--freeze-bn)
+# ==============================================================================
+paths:
+  data_root: "./data/SOPatch"
+  dino_dir: "./facebookresearch_dinov2_main"
+  anchor_ckpt: "checkpoints/best_modelss_ex.pth"   # 可选：加载 Phase 1 Ep.9 最优权重热启动共享分支
+  train_datasets: ["SEN1-2"]
+  val_datasets: ["SEN1-2"]
+
+data:
+  image_size: 512
+  batch_size: 1                                    # per-GPU batch size
+  grad_accum: 4                                    # 等效 global_bs = batch_size * world_size * grad_accum
+  num_workers: 2
+  max_rot_deg: 20.0                                # 可按课程递增：20 -> 45 -> 90
+  max_trans_px: 50.0
+  scale_min: 1.0                                   # 破尺度盲区时设为 [0.8, 1.2]
+  scale_max: 1.0
+  val_max_rot_deg: 20.0
+  val_max_trans_px: 50.0
+  val_scale_min: 1.0
+  val_scale_max: 1.0
+  seed: 2025
+
+model:
+  name: "dir_a_full"                               # 可选: dir_a_full | dir_a_distill_only | dir_a_rotscale_only
+  use_student_vfm: true
+  use_rotscale_coarse: true
+  use_teacher_distill: true                        # 训练期开启蒸馏；评估/推理可关闭彻底省去 DINOv2 显存
+  freeze_bn: true                                  # 小 batch (bs<=2) 务必开启，防止洗坏 BN 统计量
+  student_hidden_dim: 512
+  coarse_reduce_dim: 512
+  corr_dim: 256
+  corr_temperature: 0.1
+
+loss:
+  warp_weight: 1.0
+  tf_weight: 0.5
+  uni_weight: 0.1
+  delta_weight: 0.1
+  certainty_weight: 0.1
+  distill_weight: 0.5                              # VFM Student <-> Teacher (Cosine + L2) 蒸馏权重
+  coarse_theta_weight: 0.5                         # 显式仿射参数 Smooth-L1 监督权重
+  distill_l2_weight: 0.1
+
+optim:
+  epochs: 30
+  lr: 5.0e-5
+  encoder_lr_scale: 0.5                            # 编码器与 Student Adapter 使用 0.5x lr
+  weight_decay: 1.0e-4
+  warmup_epochs: 3
+  lr_patience: 5
+  early_stop: 12
+  grad_clip: 1.0
+  amp_dtype: "fp32"                                # 推荐 fp32（完全规避 fp16 溢出与 bf16 7-bit 量化上限）
+  ema_decay: 0.999                                 # 0.0 表示禁用 EMA
+  checkpoint_freq: 5
+  log_interval: 50
+
+hydra:
+  job:
+    chdir: true

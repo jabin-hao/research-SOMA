@@ -1,0 +1,96 @@
+# ==============================================================================
+# SOMA Direction A 严格全图评测 + 旋转/尺度边界扫频配置文件（Hydra）
+# ==============================================================================
+paths:
+  data_root: "./data/SOPatch"
+  checkpoint: "checkpoints/dir_a_best.pth"
+  dino_dir: "./facebookresearch_dinov2_main"
+
+model:
+  name: "dir_a_full"
+  use_student_vfm: true
+  use_rotscale_coarse: true
+  use_teacher_distill: false                       # 推理/评测期彻底卸载 304M DINOv2
+  freeze_bn: true
+  student_hidden_dim: 512
+  coarse_reduce_dim: 512
+  corr_dim: 256
+  corr_temperature: 0.1
+
+eval:
+  image_size: 512
+  batch_size: 2
+  num_workers: 2
+  seed: 2025
+  use_ema: true                                    # 若 checkpoint 含 ema_state_dict，优先使用 EMA 权重评测
+  vis_count: 2
+  skip_sweeps: false
+  suites:
+    - tag: "whole_sen12"
+      dataset: "SEN1-2"
+      split: "test"
+      max_rot_deg: 20.0
+      max_trans_px: 50.0
+      scale_min: 1.0
+      scale_max: 1.0
+    - tag: "whole_whu"
+      dataset: "WHU-SEN-City"
+      split: "test"
+      max_rot_deg: 20.0
+      max_trans_px: 50.0
+      scale_min: 1.0
+      scale_max: 1.0
+    - tag: "whole_os"
+      dataset: "OSdataset"
+      split: "test"
+      max_rot_deg: 20.0
+      max_trans_px: 50.0
+      scale_min: 1.0
+      scale_max: 1.0
+    - tag: "table1_sen12"
+      dataset: "SEN1-2"
+      split: "test"
+      max_rot_deg: 5.0
+      max_trans_px: 32.0
+      scale_min: 1.0
+      scale_max: 1.0
+  sweeps:
+    - tag: "rot_20"
+      dataset: "SEN1-2"
+      split: "test"
+      max_rot_deg: 20.0
+      max_trans_px: 32.0
+      scale_min: 1.0
+      scale_max: 1.0
+    - tag: "rot_45"
+      dataset: "SEN1-2"
+      split: "test"
+      max_rot_deg: 45.0
+      max_trans_px: 32.0
+      scale_min: 1.0
+      scale_max: 1.0
+    - tag: "rot_90"
+      dataset: "SEN1-2"
+      split: "test"
+      max_rot_deg: 90.0
+      max_trans_px: 32.0
+      scale_min: 1.0
+      scale_max: 1.0
+    - tag: "scale_10"
+      dataset: "SEN1-2"
+      split: "test"
+      max_rot_deg: 5.0
+      max_trans_px: 32.0
+      scale_min: 0.9
+      scale_max: 1.1
+    - tag: "scale_20"
+      dataset: "SEN1-2"
+      split: "test"
+      max_rot_deg: 5.0
+      max_trans_px: 32.0
+      scale_min: 0.8
+      scale_max: 1.2
+
+hydra:
+  job:
+    chdir: true

@@ -1,0 +1,43 @@
+# ==============================================================================
+# 本地 RTX 3050 Ti (4 GB VRAM) 冒烟测试配置（256x256, bs=1）
+# ==============================================================================
+paths:
+  anchor_ckpt: "checkpoints/best_modelss_ex.pth"   # 若存在则测试从 Phase 1 Ep.9 权重热启动兼容性
+  data_root: "./data/SOPatch"
+
+model:
+  name: "dir_a_full"
+  use_student_vfm: true
+  use_rotscale_coarse: true
+  use_teacher_distill: false                       # 4 GB 显存冒烟测试不加载 1.13 GB DINOv2 教师，测试蒸馏损失合成接口
+  freeze_bn: true
+  student_hidden_dim: 512
+  coarse_reduce_dim: 512
+  corr_dim: 256
+  corr_temperature: 0.1
+
+loss:
+  warp_weight: 1.0
+  tf_weight: 0.5
+  uni_weight: 0.1
+  delta_weight: 0.1
+  certainty_weight: 0.1
+  distill_weight: 0.5
+  coarse_theta_weight: 0.5
+  distill_l2_weight: 0.1
+
+smoke:
+  image_size: 256
+  batch_size: 1
+  num_steps: 5
+  lr: 5.0e-5
+  ema_decay: 0.999
+  max_rot_deg: 90.0
+  max_trans_px: 24.0
+  scale_min: 0.8
+  scale_max: 1.2
+  seed: 2025
+
+hydra:
+  job:
+    chdir: true
