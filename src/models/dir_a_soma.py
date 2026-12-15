@@ -76,7 +76,7 @@ class DirAGLAM(nn.Module):
         self.fine_matcher_2 = RefineMatcher(in_channels=64, use_certainty=False, concat_logits=False)
         self.fine_matcher_1 = RefineMatcher(in_channels=3, use_certainty=True, concat_logits=True)
 
-    def forward(self, feats1, feats2):
+    def forward(self, feats1, feats2, coarse_only=False):
         f1_16 = self.reducer_16_1(feats1["16"])
         f1_32 = self.reducer_32_1(feats1["32"])
         f2_16 = self.reducer_16_2(feats2["16"])
@@ -95,11 +95,23 @@ class DirAGLAM(nn.Module):
             corr_aux = None
 
         _, _, h1, w1 = feats1["1"].shape
+        flow_8 = theta_to_flow_aligned(theta, height=h1, width=w1)
+        if coarse_only:
+            out_dict = {
+                "coarse_theta": theta,
+                "coarse_theta_sim": theta_sim,
+                "flow_8": flow_8,
+                "flow_final": flow_8,
+            }
+            if corr_aux is not None:
+                out_dict["coarse_sim"] = corr_aux["sim"]
+                out_dict["coarse_hw"] = (corr_aux["h1"], corr_aux["w1"], corr_aux["h2"], corr_aux["w2"])
+            return out_dict
+
         _, _, h2, w2 = feats1["2"].shape
         _, _, h4, w4 = feats1["4"].shape
         _, _, h8, w8 = feats1["8"].shape
 
-        flow_8 = theta_to_flow_aligned(theta, height=h1, width=w1)
         delta_theta_8, pred_flow_8 = self.fine_matcher_8(feats1["8"], feats2["8"], theta)
         delta_flow_8 = theta_to_flow_aligned(delta_theta_8, height=h8, width=w8)
         theta_updated_8 = compose_theta(theta, delta_theta_8)
@@ -208,11 +220,18 @@ class DirASOMA(nn.Module):
         )
         return {"encoder": enc_msg, "matcher": mat_msg}
 
-    def forward(self, sar, opt, return_distill=False):
+    def forward(self, sar, opt, return_distill=False, coarse_only=False):
         want_teacher = bool(return_distill and self.encoder.has_teacher)
         feats_sar = self.encoder(sar, "sar", return_teacher=want_teacher)["sar"]
         feats_opt = self.encoder(opt, "opt", return_teacher=want_teacher)["opt"]
-        out = self.matcher(feats_sar, feats_opt)
+        if coarse_only:
+            feats_sar_m = dict(feats_sar)
+            feats_sar_m["16"] = feats_sar["16"].detach()
+            feats_opt_m = dict(feats_opt)
+            feats_opt_m["16"] = feats_opt["16"].detach()
+            out = self.matcher(feats_sar_m, feats_opt_m, coarse_only=True)
+        else:
+            out = self.matcher(feats_sar, feats_opt, coarse_only=False)
         if want_teacher:
             out["student_16_sar"] = feats_sar["16"]
             out["teacher_16_sar"] = feats_sar["teacher_16"]

@@ -30,13 +30,9 @@ class VFMStudentAdapter(nn.Module):
             nn.GELU(),
             nn.Conv2d(hidden_channels, out_channels, kernel_size=1, bias=True),
         )
-        # Zero-init final conv so initial output starts smoothly from ResNet50 layer3
-        nn.init.zeros_(self.proj[-1].weight)
-        if self.proj[-1].bias is not None:
-            nn.init.zeros_(self.proj[-1].bias)
 
     def forward(self, x):
-        return x + self.proj(x)
+        return self.proj(x)
 
 
 class ModalityBranchEncoder(nn.Module):

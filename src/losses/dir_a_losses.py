@@ -76,11 +76,11 @@ class DirACombinedLoss(nn.Module):
 
     @staticmethod
     def _feature_distill_loss(student_feat, teacher_feat, l2_weight=0.1):
-        s_norm = F.normalize(student_feat.float(), dim=1)
-        t_norm = F.normalize(teacher_feat.float().detach(), dim=1)
-        cos_loss = (1.0 - F.cosine_similarity(s_norm, t_norm, dim=1)).mean()
-        mse_loss = F.mse_loss(s_norm, t_norm)
-        return cos_loss + l2_weight * mse_loss
+        s_f = student_feat.float()
+        t_f = teacher_feat.float().detach()
+        cos_loss = (1.0 - F.cosine_similarity(F.normalize(s_f, dim=1), F.normalize(t_f, dim=1), dim=1)).mean()
+        mag_loss = F.smooth_l1_loss(s_f, t_f, beta=1.0)
+        return cos_loss + l2_weight * mag_loss
 
     @staticmethod
     def _coarse_corr_loss(sim, coarse_hw, theta_gt):
@@ -128,8 +128,42 @@ class DirACombinedLoss(nn.Module):
 
         return 0.5 * (loss_12 + loss_21)
 
-    def forward(self, output, gt_flow, theta_gt=None):
+    def forward(self, output, gt_flow, theta_gt=None, coarse_only=False):
         gt_flow = gt_flow.float()
+        if coarse_only:
+            coarse_rmse = safe_flow_loss(output["flow_8"].float(), gt_flow)["rmse"]
+            total = gt_flow.new_tensor(0.0)
+            metrics = {
+                "warp_rmse": coarse_rmse.detach(),
+                "coarse_rmse": coarse_rmse.detach(),
+            }
+            if self.coarse_theta_weight > 0.0 and theta_gt is not None and "coarse_theta" in output:
+                theta_gt_f = theta_gt.float()
+                c_loss = F.smooth_l1_loss(output["coarse_theta"].float(), theta_gt_f, beta=0.05)
+                if "coarse_theta_sim" in output:
+                    c_loss = c_loss + 0.5 * F.smooth_l1_loss(output["coarse_theta_sim"].float(), theta_gt_f, beta=0.05)
+                total = total + self.coarse_theta_weight * c_loss
+                metrics["coarse_theta_loss"] = c_loss.detach()
+
+            if self.coarse_corr_weight > 0.0 and theta_gt is not None and "coarse_sim" in output and "coarse_hw" in output:
+                corr_loss = self._coarse_corr_loss(output["coarse_sim"], output["coarse_hw"], theta_gt)
+                total = total + self.coarse_corr_weight * corr_loss
+                metrics["coarse_corr_loss"] = corr_loss.detach()
+
+            if self.distill_weight > 0.0 and "student_16_sar" in output and "teacher_16_sar" in output:
+                d_sar = self._feature_distill_loss(
+                    output["student_16_sar"], output["teacher_16_sar"], self.distill_l2_weight
+                )
+                d_opt = self._feature_distill_loss(
+                    output["student_16_opt"], output["teacher_16_opt"], self.distill_l2_weight
+                )
+                distill_loss = 0.5 * (d_sar + d_opt)
+                total = total + self.distill_weight * distill_loss
+                metrics["distill_loss"] = distill_loss.detach()
+
+            metrics["total_loss"] = total.detach()
+            return total, metrics
+
         h_full, w_full = gt_flow.shape[2:]
 
         pred_flow = output["flow_final"].float()

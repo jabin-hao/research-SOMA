@@ -53,27 +53,51 @@ def _init_dist():
 @torch.no_grad()
 def _evaluate(model, val_loader, device, world_size, amp_dtype):
     model.eval()
-    total_rmse = 0.0
-    total_cmr1 = 0.0
+    total_final_rmse = 0.0
+    total_coarse_rmse = 0.0
+    cmr1 = 0.0
+    cmr2 = 0.0
+    cmr3 = 0.0
+    cmr5 = 0.0
     count = 0
     for batch in val_loader:
         sar = batch["sar_transformed"].to(device, non_blocking=True)
         opt = batch["opt_original"].to(device, non_blocking=True)
         gt_flow = batch["warp"].to(device, non_blocking=True).permute(0, 3, 1, 2).float()
         with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
-            out = model(sar, opt, return_distill=False)
+            out = model(sar, opt, return_distill=False, coarse_only=False)
         pred_flow = out["flow_final"].float()
-        epe = torch.norm(pred_flow - gt_flow, dim=1)
-        per_sample_rmse = torch.sqrt((epe ** 2).mean(dim=(1, 2)) + 1e-8)
-        total_rmse += per_sample_rmse.sum().item()
-        total_cmr1 += (per_sample_rmse < 1.0).float().sum().item()
+        epe_final = torch.norm(pred_flow - gt_flow, dim=1)
+        sample_rmse = torch.sqrt((epe_final ** 2).mean(dim=(1, 2)) + 1e-8)
+
+        coarse_flow = out["flow_8"].float()
+        epe_coarse = torch.norm(coarse_flow - gt_flow, dim=1)
+        sample_coarse_rmse = torch.sqrt((epe_coarse ** 2).mean(dim=(1, 2)) + 1e-8)
+
+        total_final_rmse += sample_rmse.sum().item()
+        total_coarse_rmse += sample_coarse_rmse.sum().item()
+        cmr1 += (sample_rmse < 1.0).float().sum().item()
+        cmr2 += (sample_rmse < 2.0).float().sum().item()
+        cmr3 += (sample_rmse < 3.0).float().sum().item()
+        cmr5 += (sample_rmse < 5.0).float().sum().item()
         count += sar.shape[0]
 
-    stats = torch.tensor([total_rmse, total_cmr1, float(count)], dtype=torch.float64, device=device)
+    stats = torch.tensor(
+        [total_final_rmse, total_coarse_rmse, cmr1, cmr2, cmr3, cmr5, float(count)],
+        dtype=torch.float64,
+        device=device,
+    )
     if world_size > 1:
         dist.all_reduce(stats, op=dist.ReduceOp.SUM)
-    denom = max(stats[2].item(), 1.0)
-    return stats[0].item() / denom, 100.0 * stats[1].item() / denom
+    denom = max(stats[6].item(), 1.0)
+    return {
+        "rmse": stats[0].item() / denom,
+        "coarse_rmse": stats[1].item() / denom,
+        "cmr1": 100.0 * stats[2].item() / denom,
+        "cmr2": 100.0 * stats[3].item() / denom,
+        "cmr3": 100.0 * stats[4].item() / denom,
+        "cmr5": 100.0 * stats[5].item() / denom,
+    }
 
 
 def _partition_params(raw_model, cfg):
@@ -139,6 +163,14 @@ def main(cfg):
     raw_model = model.module if world_size > 1 else base_model
 
     new_params, warm_matcher_params, warm_encoder_params = _partition_params(raw_model, cfg)
+    student_params = [
+        p for n, p in raw_model.named_parameters()
+        if p.requires_grad and bool(cfg.model.use_student_vfm) and ("vfm_student" in n)
+    ]
+    coarse_params = [
+        p for n, p in raw_model.named_parameters()
+        if p.requires_grad and bool(cfg.model.use_rotscale_coarse) and ("coarse_matcher" in n)
+    ]
     stage2_targets = {
         "new": float(cfg.optim.lr),
         "warm_matcher": float(cfg.optim.get("warm_matcher_lr", 1.0e-5)),
@@ -245,7 +277,7 @@ def main(cfg):
         freeze_now = use_stage1 and (epoch < freeze_anchor_epochs)
         is_stage2_transition = (epoch == transition_epoch)
         if is_main:
-            mode_tag = "STAGE1(freeze anchor)" if freeze_now else "STAGE2(joint fine-tune)"
+            mode_tag = "STAGE1(freeze anchor, coarse+distill only)" if freeze_now else "STAGE2(joint fine-tune)"
             print(f"=== Epoch {epoch} | {mode_tag} ===", flush=True)
 
         model.train()
@@ -263,8 +295,8 @@ def main(cfg):
             theta_gt = batch["theta_gt"].to(device, non_blocking=True)
 
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
-                out = model(sar, opt, return_distill=cfg.model.use_teacher_distill)
-            loss, metrics = criterion(out, gt_flow, theta_gt=theta_gt)
+                out = model(sar, opt, return_distill=cfg.model.use_teacher_distill, coarse_only=freeze_now)
+            loss, metrics = criterion(out, gt_flow, theta_gt=theta_gt, coarse_only=freeze_now)
 
             if not torch.isfinite(loss):
                 optimizer.zero_grad(set_to_none=True)
@@ -292,8 +324,13 @@ def main(cfg):
                     _set_stage_lrs(optimizer, stage2_targets, ramp=ramp)
 
                 scaler.unscale_(optimizer)
-                clip_targets = new_params if freeze_now else raw_model.parameters()
-                torch.nn.utils.clip_grad_norm_(clip_targets, float(cfg.optim.grad_clip))
+                if freeze_now:
+                    if student_params:
+                        torch.nn.utils.clip_grad_norm_(student_params, float(cfg.optim.grad_clip))
+                    if coarse_params:
+                        torch.nn.utils.clip_grad_norm_(coarse_params, float(cfg.optim.grad_clip))
+                else:
+                    torch.nn.utils.clip_grad_norm_(raw_model.parameters(), float(cfg.optim.grad_clip))
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
@@ -305,7 +342,8 @@ def main(cfg):
             if is_main and (step_idx == 1 or step_idx % int(cfg.optim.log_interval) == 0 or step_idx == total_steps):
                 sec_it = (time.time() - t0) / step_idx
                 eta_m = sec_it * (total_steps - step_idx) / 60.0
-                parts = [f"warp={metrics['warp_rmse'].item():.4f}"]
+                rmse_lbl = "coarse_rmse" if freeze_now else "warp"
+                parts = [f"{rmse_lbl}={metrics['warp_rmse'].item():.4f}"]
                 if "coarse_theta_loss" in metrics:
                     parts.append(f"coarse={metrics['coarse_theta_loss'].item():.4f}")
                 if "coarse_corr_loss" in metrics:
@@ -319,10 +357,12 @@ def main(cfg):
                 )
 
         avg_train = running_loss / max(valid_steps, 1)
-        live_rmse, live_cmr1 = _evaluate(model, val_loader, device, world_size, amp_dtype)
+        live_val = _evaluate(model, val_loader, device, world_size, amp_dtype)
         with ema.average_parameters(raw_model):
-            ema_rmse, ema_cmr1 = _evaluate(model, val_loader, device, world_size, amp_dtype)
+            ema_val = _evaluate(model, val_loader, device, world_size, amp_dtype)
 
+        live_rmse, live_cmr1 = live_val["rmse"], live_val["cmr1"]
+        ema_rmse, ema_cmr1 = ema_val["rmse"], ema_val["cmr1"]
         use_ema_rmse = ema_rmse <= live_rmse
         use_ema_cmr1 = ema_cmr1 >= live_cmr1
         eval_rmse = ema_rmse if use_ema_rmse else live_rmse
@@ -345,17 +385,22 @@ def main(cfg):
         if is_main:
             ep_min = (time.time() - t0) / 60.0
             print(
-                f"Epoch {epoch} finished in {ep_min:.1f}m | Train={avg_train:.4f} | "
-                f"Live Val RMSE={live_rmse:.4f} CMR@1px={live_cmr1:.2f}% | "
-                f"EMA Val RMSE={ema_rmse:.4f} CMR@1px={ema_cmr1:.2f}%",
+                f"Epoch {epoch} finished in {ep_min:.1f}m | Train={avg_train:.4f}\n"
+                f"  Live Val: Coarse={live_val['coarse_rmse']:.4f} | Final RMSE={live_val['rmse']:.4f} | "
+                f"CMR@1/2/3/5={live_val['cmr1']:.2f}/{live_val['cmr2']:.2f}/{live_val['cmr3']:.2f}/{live_val['cmr5']:.2f}%\n"
+                f"  EMA  Val: Coarse={ema_val['coarse_rmse']:.4f} | Final RMSE={ema_val['rmse']:.4f} | "
+                f"CMR@1/2/3/5={ema_val['cmr1']:.2f}/{ema_val['cmr2']:.2f}/{ema_val['cmr3']:.2f}/{ema_val['cmr5']:.2f}%",
                 flush=True,
             )
             if writer is not None:
                 writer.add_scalar("train/loss", avg_train, epoch)
-                writer.add_scalar("val/live_rmse", live_rmse, epoch)
-                writer.add_scalar("val/live_cmr1", live_cmr1, epoch)
-                writer.add_scalar("val/ema_rmse", ema_rmse, epoch)
-                writer.add_scalar("val/ema_cmr1", ema_cmr1, epoch)
+                for tag, stats_dict in (("live", live_val), ("ema", ema_val)):
+                    writer.add_scalar(f"val/{tag}_coarse_rmse", stats_dict["coarse_rmse"], epoch)
+                    writer.add_scalar(f"val/{tag}_rmse", stats_dict["rmse"], epoch)
+                    writer.add_scalar(f"val/{tag}_cmr1", stats_dict["cmr1"], epoch)
+                    writer.add_scalar(f"val/{tag}_cmr2", stats_dict["cmr2"], epoch)
+                    writer.add_scalar(f"val/{tag}_cmr3", stats_dict["cmr3"], epoch)
+                    writer.add_scalar(f"val/{tag}_cmr5", stats_dict["cmr5"], epoch)
 
             if improved_cmr1:
                 cmr1_src = "ema" if use_ema_cmr1 else "live"

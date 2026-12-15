@@ -152,6 +152,73 @@ def main(cfg):
         torch.cuda.reset_peak_memory_stats(device)
 
     model.train()
+    # Check 3b: 30-step Stage 1 coarse_only single-batch convergence sanity check (with frozen anchor check)
+    student_params, coarse_params, warm_params = [], [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if "vfm_student" in name:
+            student_params.append(p)
+        elif "coarse_matcher" in name:
+            coarse_params.append(p)
+        else:
+            warm_params.append(p)
+    warm_snap = [p.detach().clone() for p in warm_params]
+
+    stage1_opt = torch.optim.AdamW(
+        [
+            {"params": student_params + coarse_params, "lr": 5.0e-4},
+            {"params": warm_params, "lr": 0.0},
+        ],
+        weight_decay=1e-4,
+    )
+    fixed_batch = next(iter(loader))
+    sar_s1 = fixed_batch["sar_transformed"].to(device)
+    opt_s1 = fixed_batch["opt_original"].to(device)
+    gt_flow_s1 = fixed_batch["warp"].to(device).permute(0, 3, 1, 2)
+    theta_s1 = fixed_batch["theta_gt"].to(device)
+    # Fixed deterministic spatially smooth LayerNorm synthetic teacher features at 1/16 resolution
+    torch.manual_seed(int(cfg.smoke.seed) + 7)
+    gh16 = int(cfg.smoke.image_size) // 16
+    raw_t_sar = torch.nn.functional.avg_pool2d(torch.randn(sar_s1.shape[0], 1024, gh16 * 2, gh16 * 2, device=device), 2)
+    raw_t_opt = torch.nn.functional.avg_pool2d(torch.randn(opt_s1.shape[0], 1024, gh16 * 2, gh16 * 2, device=device), 2)
+    t_sar_syn = torch.nn.functional.layer_norm(raw_t_sar.permute(0, 2, 3, 1), [1024]).permute(0, 3, 1, 2)
+    t_opt_syn = torch.nn.functional.layer_norm(raw_t_opt.permute(0, 2, 3, 1), [1024]).permute(0, 3, 1, 2)
+
+    model.train()
+    init_distill = final_distill = None
+    init_corr = final_corr = None
+    for s1_step in range(1, 31):
+        stage1_opt.zero_grad(set_to_none=True)
+        out_s1 = model(sar_s1, opt_s1, return_distill=False, coarse_only=True)
+        out_s1["student_16_sar"] = model.encoder.sar_encoder(sar_s1)["16"]
+        out_s1["teacher_16_sar"] = t_sar_syn
+        out_s1["student_16_opt"] = model.encoder.opt_encoder(opt_s1)["16"]
+        out_s1["teacher_16_opt"] = t_opt_syn
+        loss_s1, m_s1 = criterion(out_s1, gt_flow_s1, theta_gt=theta_s1, coarse_only=True)
+        loss_s1.backward()
+        for p in warm_params:
+            p.grad = None
+        torch.nn.utils.clip_grad_norm_(student_params, 5.0)
+        torch.nn.utils.clip_grad_norm_(coarse_params, 5.0)
+        stage1_opt.step()
+
+        d_val = m_s1["distill_loss"].item()
+        c_val = m_s1["coarse_corr_loss"].item()
+        if s1_step == 1:
+            init_distill, init_corr = d_val, c_val
+        if s1_step == 30:
+            final_distill, final_corr = d_val, c_val
+
+    warm_changed = any(not torch.equal(p.detach(), ref) for p, ref in zip(warm_params, warm_snap))
+    assert not warm_changed, "Frozen anchor weights mutated during Stage 1!"
+    assert final_distill < 0.7 * init_distill, f"Stage 1 distill failed to converge: {init_distill:.4f} -> {final_distill:.4f}"
+    assert final_corr < init_corr - 1.0, f"Stage 1 corr failed to converge: {init_corr:.4f} -> {final_corr:.4f}"
+    print(
+        f"[Stage1 30-step Convergence PASS] distill: {init_distill:.4f}->{final_distill:.4f} | "
+        f"corr: {init_corr:.4f}->{final_corr:.4f} | coarse_rmse: {m_s1['coarse_rmse'].item():.2f} px | warm_anchor_frozen=True"
+    )
+
     for step, batch in enumerate(loader, start=1):
         if step > int(cfg.smoke.num_steps):
             break
@@ -161,8 +228,8 @@ def main(cfg):
         theta_gt = batch["theta_gt"].to(device)
 
         optimizer.zero_grad(set_to_none=True)
-        out = model(sar, opt, return_distill=False)
-        loss, metrics = criterion(out, gt_flow, theta_gt=theta_gt)
+        out = model(sar, opt, return_distill=False, coarse_only=False)
+        loss, metrics = criterion(out, gt_flow, theta_gt=theta_gt, coarse_only=False)
         loss.backward()
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         assert torch.isfinite(loss), f"Non-finite loss at step {step}"
@@ -178,33 +245,6 @@ def main(cfg):
         )
 
     assert ema.updates == int(cfg.smoke.num_steps), f"Unexpected ema.updates={ema.updates}"
-
-    # Verify Stage-1 anchor freeze: clearing warm grads leaves anchor weights bitwise unchanged while new params update
-    new_params = []
-    warm_params = []
-    for name, p in model.named_parameters():
-        if not p.requires_grad:
-            continue
-        if ("vfm_student" in name) or ("coarse_matcher" in name):
-            new_params.append(p)
-        else:
-            warm_params.append(p)
-    warm_snap = [p.detach().clone() for p in warm_params]
-    new_snap = [p.detach().clone() for p in new_params]
-
-    optimizer.zero_grad(set_to_none=True)
-    out_frz = model(sar, opt, return_distill=False)
-    loss_frz, _ = criterion(out_frz, gt_flow, theta_gt=theta_gt)
-    loss_frz.backward()
-    for p in warm_params:
-        p.grad = None
-    torch.nn.utils.clip_grad_norm_(new_params, 1.0)
-    optimizer.step()
-
-    warm_changed = any(not torch.equal(p.detach(), ref) for p, ref in zip(warm_params, warm_snap))
-    new_changed = any(not torch.equal(p.detach(), ref) for p, ref in zip(new_params, new_snap))
-    assert not warm_changed, "Frozen anchor weights mutated when grad was cleared!"
-    assert new_changed, "New student/coarse weights did not update during Stage 1!"
 
     # Verify EMA apply/restore + atomic checkpoint save/reload
     with ema.average_parameters(model):
