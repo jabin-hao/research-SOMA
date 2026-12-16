@@ -10,11 +10,49 @@ Direction A 旋转/尺度显式解耦粗匹配器（RotScaleCoarseMatcher）
   4. 通过零 SVD、全程可微的 2D 加权 Procrustes 闭式解析解直接求得相似变换 (s, R(θ), t)；
   5. 以该相似矩阵预对齐目标特征，再用零初始化轻量残差头微调小量非刚性仿射残差。
 """
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from src.models.components import compose_theta
+
+
+def _apply_2d_rope(x, h, w):
+    """Apply resolution-agnostic 2D Rotary Position Embeddings on [B, heads, H*W, head_dim]."""
+    head_dim = x.shape[-1]
+    d_half = (head_dim // 4) * 2
+    if d_half <= 0:
+        return x
+
+    device = x.device
+    dtype = x.dtype
+    n_freqs = d_half // 2
+    freqs = (2.0 ** torch.linspace(0.0, 3.0, n_freqs, device=device, dtype=torch.float32)) * math.pi
+
+    xs = torch.linspace(-1.0 + 1.0 / w, 1.0 - 1.0 / w, w, device=device, dtype=torch.float32)
+    ys = torch.linspace(-1.0 + 1.0 / h, 1.0 - 1.0 / h, h, device=device, dtype=torch.float32)
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    gx = gx.reshape(-1, 1) * freqs.view(1, -1)  # [N, n_freqs]
+    gy = gy.reshape(-1, 1) * freqs.view(1, -1)  # [N, n_freqs]
+
+    cos_x, sin_x = gx.cos().to(dtype), gx.sin().to(dtype)
+    cos_y, sin_y = gy.cos().to(dtype), gy.sin().to(dtype)
+
+    x_part = x[..., :d_half]
+    y_part = x[..., d_half : 2 * d_half]
+    rest = x[..., 2 * d_half :]
+
+    def _rot(t, c, s):
+        t0 = t[..., 0::2]
+        t1 = t[..., 1::2]
+        out0 = t0 * c.unsqueeze(0).unsqueeze(0) - t1 * s.unsqueeze(0).unsqueeze(0)
+        out1 = t0 * s.unsqueeze(0).unsqueeze(0) + t1 * c.unsqueeze(0).unsqueeze(0)
+        return torch.stack([out0, out1], dim=-1).flatten(-2)
+
+    out_x = _rot(x_part, cos_x, sin_x)
+    out_y = _rot(y_part, cos_y, sin_y)
+    return torch.cat([out_x, out_y, rest], dim=-1) if rest.shape[-1] > 0 else torch.cat([out_x, out_y], dim=-1)
 
 
 def analytic_weighted_procrustes_2d(src_pts, dst_pts, weights, scale_min=0.5, scale_max=2.0, eps=1e-6):
@@ -74,7 +112,7 @@ def analytic_weighted_procrustes_2d(src_pts, dst_pts, weights, scale_min=0.5, sc
 
 
 class CoarseCrossAttnBlock(nn.Module):
-    """Lightweight rotation/scale-equivariant Self+Cross Attention + FFN over coarse tokens."""
+    """2D-RoPE Self-Attn + Content-Only Cross-Attn + 3x3 DWConv Mix-FFN over coarse tokens."""
 
     def __init__(self, dim=256, num_heads=8, mlp_ratio=2.0):
         super().__init__()
@@ -93,16 +131,17 @@ class CoarseCrossAttnBlock(nn.Module):
 
         hidden_dim = int(dim * mlp_ratio)
         self.norm_ffn = nn.LayerNorm(dim)
-        self.ffn = nn.Sequential(
-            nn.Linear(dim, hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, dim),
-        )
+        self.fc1 = nn.Linear(dim, hidden_dim)
+        self.dwconv = nn.Conv2d(hidden_dim, hidden_dim, kernel_size=3, padding=1, groups=hidden_dim)
+        self.act = nn.GELU()
+        self.fc2 = nn.Linear(hidden_dim, dim)
 
-    def _mh_self_attn(self, x):
+    def _mh_self_attn(self, x, h, w):
         b, n, c = x.shape
         qkv = self.self_qkv(self.norm_self(x)).view(b, n, 3, self.num_heads, self.head_dim)
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+        q = _apply_2d_rope(q, h, w)
+        k = _apply_2d_rope(k, h, w)
         out = F.scaled_dot_product_attention(q, k, v)
         out = out.transpose(1, 2).reshape(b, n, c)
         return x + self.self_proj(out)
@@ -117,13 +156,19 @@ class CoarseCrossAttnBlock(nn.Module):
         out = out.transpose(1, 2).reshape(b, nq, c)
         return q_tokens + self.cross_proj(out)
 
-    def forward(self, t1, t2):
-        t1 = self._mh_self_attn(t1)
-        t2 = self._mh_self_attn(t2)
+    def _mix_ffn(self, x, h, w):
+        b = x.shape[0]
+        y = self.fc1(self.norm_ffn(x)).transpose(1, 2).view(b, -1, h, w)
+        y = self.act(self.dwconv(y)).flatten(2).transpose(1, 2)
+        return x + self.fc2(y)
+
+    def forward(self, t1, t2, h1, w1, h2, w2):
+        t1 = self._mh_self_attn(t1, h1, w1)
+        t2 = self._mh_self_attn(t2, h2, w2)
         t1_c = self._mh_cross_attn(t1, t2)
         t2_c = self._mh_cross_attn(t2, t1)
-        t1 = t1_c + self.ffn(self.norm_ffn(t1_c))
-        t2 = t2_c + self.ffn(self.norm_ffn(t2_c))
+        t1 = self._mix_ffn(t1_c, h1, w1)
+        t2 = self._mix_ffn(t2_c, h2, w2)
         return t1, t2
 
 
@@ -187,7 +232,7 @@ class RotScaleCoarseMatcher(nn.Module):
         coords = torch.stack([grid_x, grid_y], dim=-1).reshape(-1, 2)  # [H*W, 2]
         return coords
 
-    def forward(self, feat1, feat2):
+    def forward(self, feat1, feat2, valid_mask_1=None):
         b, _, h1, w1 = feat1.shape
         _, _, h2, w2 = feat2.shape
 
@@ -197,7 +242,7 @@ class RotScaleCoarseMatcher(nn.Module):
         t1 = f1.flatten(2).transpose(1, 2)  # [B, N1, D]
         t2 = f2.flatten(2).transpose(1, 2)  # [B, N2, D]
         for block in self.attn_blocks:
-            t1, t2 = block(t1, t2)
+            t1, t2 = block(t1, t2, h1, w1, h2, w2)
 
         q1_flat = F.normalize(t1, dim=-1)                  # [B, N1, D]
         k2_flat = F.normalize(t2, dim=-1).transpose(1, 2)  # [B, D, N2]
@@ -214,6 +259,12 @@ class RotScaleCoarseMatcher(nn.Module):
         weights = corr_prob.sum(dim=-1)  # [B, N1], high when match is crisp & mutual
         corr_norm = corr_prob / weights.unsqueeze(-1).clamp(min=1e-8)
         dst_pts = torch.bmm(corr_norm, dst_grid)  # [B, N1, 2] reciprocal-weighted target location
+
+        if valid_mask_1 is not None:
+            vm = valid_mask_1.to(device=weights.device, dtype=weights.dtype)
+            use_vm = vm.sum(dim=1, keepdim=True) >= 4.0
+            eff_mask = torch.where(use_vm, vm, torch.ones_like(vm))
+            weights = weights * eff_mask
 
         theta_sim = analytic_weighted_procrustes_2d(
             src_pts, dst_pts, weights,

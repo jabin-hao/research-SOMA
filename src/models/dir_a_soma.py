@@ -92,7 +92,9 @@ class DirAGLAM(nn.Module):
         feat2_coarse = torch.cat([f2_16, f2_32], dim=1)
 
         if self.use_rotscale_coarse:
-            theta, theta_sim, corr_aux = self.coarse_matcher(feat1_coarse, feat2_coarse)
+            valid_px = (feats1["1"].abs().sum(dim=1, keepdim=True) > 1e-4).float()
+            valid_mask_1 = (F.adaptive_avg_pool2d(valid_px, output_size=feat1_coarse.shape[2:]) > 0.9).float().flatten(1)
+            theta, theta_sim, corr_aux = self.coarse_matcher(feat1_coarse, feat2_coarse, valid_mask_1=valid_mask_1)
         else:
             theta = self.coarse_matcher(feat1_coarse, feat2_coarse)
             theta_sim = theta

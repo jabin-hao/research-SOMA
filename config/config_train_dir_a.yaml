@@ -43,7 +43,7 @@ model:
   coarse_reduce_dim: 512
   corr_dim: 256
   corr_temperature: 0.07
-  coarse_attn_layers: 2                            # 轻量 2 层 Self+Cross Attention 增强跨模态 4D 相关性
+  coarse_attn_layers: 1                            # 单层 2D RoPE Self-Attn + 纯内容 Cross-Attn + 3x3 DWConv Mix-FFN
   use_res_head: false                              # 关闭 CNN 残差头捷径，粗变换 100% 由 Procrustes 求解
 
 loss:
