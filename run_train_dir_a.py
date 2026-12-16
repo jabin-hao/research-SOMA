@@ -103,8 +103,8 @@ def _evaluate(model, val_loader, device, world_size, amp_dtype):
 def _partition_params(raw_model, cfg):
     """Split trainable parameters into newly initialized modules vs warm-started anchor weights."""
     new_params, warm_matcher_params, warm_encoder_params = [], [], []
-    use_student = bool(cfg.model.use_student_vfm)
-    use_rotscale = bool(cfg.model.use_rotscale_coarse)
+    use_student = bool(getattr(raw_model.encoder, "use_student_vfm", cfg.model.use_student_vfm))
+    use_rotscale = bool(getattr(raw_model.matcher, "use_rotscale_coarse", cfg.model.use_rotscale_coarse))
     for name, p in raw_model.named_parameters():
         if not p.requires_grad:
             continue
@@ -163,13 +163,15 @@ def main(cfg):
     raw_model = model.module if world_size > 1 else base_model
 
     new_params, warm_matcher_params, warm_encoder_params = _partition_params(raw_model, cfg)
+    has_student = bool(getattr(raw_model.encoder, "use_student_vfm", cfg.model.use_student_vfm))
+    has_rotscale = bool(getattr(raw_model.matcher, "use_rotscale_coarse", cfg.model.use_rotscale_coarse))
     student_params = [
         p for n, p in raw_model.named_parameters()
-        if p.requires_grad and bool(cfg.model.use_student_vfm) and ("vfm_student" in n)
+        if p.requires_grad and has_student and ("vfm_student" in n)
     ]
     coarse_params = [
         p for n, p in raw_model.named_parameters()
-        if p.requires_grad and bool(cfg.model.use_rotscale_coarse) and ("coarse_matcher" in n)
+        if p.requires_grad and has_rotscale and ("coarse_matcher" in n)
     ]
     stage2_targets = {
         "new": float(cfg.optim.lr),

@@ -155,13 +155,15 @@ def main(cfg):
 
     model.train()
     # Check 3b: 30-step Stage 1 coarse_only single-batch convergence sanity check (with frozen anchor check)
+    has_student = bool(model.encoder.use_student_vfm)
+    has_rotscale = bool(model.matcher.use_rotscale_coarse)
     student_params, coarse_params, warm_params = [], [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if "vfm_student" in name:
+        if has_student and ("vfm_student" in name):
             student_params.append(p)
-        elif "coarse_matcher" in name:
+        elif has_rotscale and ("coarse_matcher" in name):
             coarse_params.append(p)
         else:
             warm_params.append(p)
@@ -201,12 +203,14 @@ def main(cfg):
         loss_s1.backward()
         for p in warm_params:
             p.grad = None
-        torch.nn.utils.clip_grad_norm_(student_params, 5.0)
-        torch.nn.utils.clip_grad_norm_(coarse_params, 5.0)
+        if student_params:
+            torch.nn.utils.clip_grad_norm_(student_params, 5.0)
+        if coarse_params:
+            torch.nn.utils.clip_grad_norm_(coarse_params, 5.0)
         stage1_opt.step()
 
         d_val = m_s1["distill_loss"].item()
-        c_val = m_s1["coarse_corr_loss"].item()
+        c_val = m_s1["coarse_corr_loss"].item() if "coarse_corr_loss" in m_s1 else 0.0
         if s1_step == 1:
             init_distill, init_corr = d_val, c_val
         if s1_step == 30:
@@ -214,8 +218,10 @@ def main(cfg):
 
     warm_changed = any(not torch.equal(p.detach(), ref) for p, ref in zip(warm_params, warm_snap))
     assert not warm_changed, "Frozen anchor weights mutated during Stage 1!"
-    assert final_distill < 0.7 * init_distill, f"Stage 1 distill failed to converge: {init_distill:.4f} -> {final_distill:.4f}"
-    assert final_corr < init_corr - 1.0, f"Stage 1 corr failed to converge: {init_corr:.4f} -> {final_corr:.4f}"
+    if has_student:
+        assert final_distill < 0.7 * init_distill, f"Stage 1 distill failed to converge: {init_distill:.4f} -> {final_distill:.4f}"
+    if has_rotscale:
+        assert final_corr < init_corr - 1.0, f"Stage 1 corr failed to converge: {init_corr:.4f} -> {final_corr:.4f}"
     print(
         f"[Stage1 30-step Convergence PASS] distill: {init_distill:.4f}->{final_distill:.4f} | "
         f"corr: {init_corr:.4f}->{final_corr:.4f} | coarse_rmse: {m_s1['coarse_rmse'].item():.2f} px | warm_anchor_frozen=True"

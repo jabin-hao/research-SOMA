@@ -117,8 +117,9 @@ class DirAEncoder(nn.Module):
         if self._teacher_dino is None:
             return None
         b = x.shape[0]
-        x_dino = F.interpolate(x.float(), size=(448, 448), mode="bilinear", align_corners=False)
-        dino_feats = self._teacher_dino.forward_features(x_dino)
+        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=x.is_cuda):
+            x_dino = F.interpolate(x.float(), size=(448, 448), mode="bilinear", align_corners=False)
+            dino_feats = self._teacher_dino.forward_features(x_dino)
         dino_out = dino_feats["x_norm_patchtokens"].permute(0, 2, 1).reshape(b, 1024, 32, 32).float()
         if target_hw is not None and dino_out.shape[2:] != tuple(target_hw):
             dino_out = F.interpolate(dino_out, size=target_hw, mode="bilinear", align_corners=False)

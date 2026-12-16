@@ -21,7 +21,7 @@ data:
   max_trans_px: 50.0
   scale_min: 0.8                                   # 破尺度盲区时设为 [0.8, 1.2]
   scale_max: 1.2
-  train_border_mode: "reflect"                     # 训练期用 BORDER_REFLECT_101 堵死黑边角度捷径
+  train_border_mode: "constant"                    # 与评测保持一致，杜绝反射填充伪纹理
   easy_mix_prob: 0.5                               # 50% 采样常规 ±20°, s=1.0 保住小角度亚像素精度
   easy_max_rot_deg: 20.0
   easy_max_trans_px: 50.0
