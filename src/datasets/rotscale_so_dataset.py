@@ -47,7 +47,14 @@ def compute_flow_and_theta(height, width, M):
     return flow_tensor, theta_gt
 
 
-def apply_affine_pair(sar_img, max_rot_deg=20.0, max_trans_px=50.0, scale_min=1.0, scale_max=1.0):
+def apply_affine_pair(
+    sar_img,
+    max_rot_deg=20.0,
+    max_trans_px=50.0,
+    scale_min=1.0,
+    scale_max=1.0,
+    border_mode="constant",
+):
     """Apply random similarity transform (angle, tx, ty, scale) to PIL image sar_img."""
     img_np = np.array(sar_img)
     h, w = img_np.shape[:2]
@@ -62,7 +69,8 @@ def apply_affine_pair(sar_img, max_rot_deg=20.0, max_trans_px=50.0, scale_min=1.
     M[:, 2] += [tx, ty]
 
     flow, theta_gt = compute_flow_and_theta(h, w, M)
-    transformed_np = cv2.warpAffine(img_np, M, (w, h), flags=cv2.INTER_LINEAR)
+    cv_border = cv2.BORDER_REFLECT_101 if str(border_mode).lower() == "reflect" else cv2.BORDER_CONSTANT
+    transformed_np = cv2.warpAffine(img_np, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv_border)
     return Image.fromarray(transformed_np), flow, M, theta_gt
 
 
@@ -80,6 +88,12 @@ class RotScaleSODataset(Dataset):
         max_trans_px=50.0,
         scale_min=1.0,
         scale_max=1.0,
+        border_mode="constant",
+        easy_mix_prob=0.0,
+        easy_max_rot_deg=20.0,
+        easy_max_trans_px=50.0,
+        easy_scale_min=1.0,
+        easy_scale_max=1.0,
     ):
         self.image_size = int(image_size)
         self.apply_transform = bool(apply_transform)
@@ -87,6 +101,12 @@ class RotScaleSODataset(Dataset):
         self.max_trans_px = float(max_trans_px)
         self.scale_min = float(scale_min)
         self.scale_max = float(scale_max)
+        self.border_mode = str(border_mode)
+        self.easy_mix_prob = float(easy_mix_prob)
+        self.easy_max_rot_deg = float(easy_max_rot_deg)
+        self.easy_max_trans_px = float(easy_max_trans_px)
+        self.easy_scale_min = float(easy_scale_min)
+        self.easy_scale_max = float(easy_scale_max)
         self.to_tensor = transforms.ToTensor()
 
         dataset_folders = ["OSdataset", "WHU-SEN-City", "SEN1-2"] if dataset_folder is None else list(dataset_folder)
@@ -123,12 +143,19 @@ class RotScaleSODataset(Dataset):
             "opt_original": self.to_tensor(opt_orig),
         }
         if self.apply_transform:
+            if self.easy_mix_prob > 0.0 and np.random.rand() < self.easy_mix_prob:
+                rot_d, tr_px = self.easy_max_rot_deg, self.easy_max_trans_px
+                s_min, s_max = self.easy_scale_min, self.easy_scale_max
+            else:
+                rot_d, tr_px = self.max_rot_deg, self.max_trans_px
+                s_min, s_max = self.scale_min, self.scale_max
             sar_trans, warp, M, theta_gt = apply_affine_pair(
                 sar_orig,
-                max_rot_deg=self.max_rot_deg,
-                max_trans_px=self.max_trans_px,
-                scale_min=self.scale_min,
-                scale_max=self.scale_max,
+                max_rot_deg=rot_d,
+                max_trans_px=tr_px,
+                scale_min=s_min,
+                scale_max=s_max,
+                border_mode=self.border_mode,
             )
             out["sar_transformed"] = self.to_tensor(sar_trans)
             out["warp"] = warp
@@ -150,6 +177,7 @@ class SyntheticRotScaleDataset(Dataset):
         max_trans_px=24.0,
         scale_min=0.8,
         scale_max=1.2,
+        border_mode="constant",
     ):
         self.num_samples = int(num_samples)
         self.image_size = int(image_size)
@@ -157,6 +185,7 @@ class SyntheticRotScaleDataset(Dataset):
         self.max_trans_px = float(max_trans_px)
         self.scale_min = float(scale_min)
         self.scale_max = float(scale_max)
+        self.border_mode = str(border_mode)
         self.to_tensor = transforms.ToTensor()
 
     def __len__(self):
@@ -195,6 +224,7 @@ class SyntheticRotScaleDataset(Dataset):
             max_trans_px=self.max_trans_px,
             scale_min=self.scale_min,
             scale_max=self.scale_max,
+            border_mode=self.border_mode,
         )
         return {
             "sar_original": self.to_tensor(sar_orig),

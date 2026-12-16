@@ -27,6 +27,7 @@ from src.models.arch_factory import model_factory
 from src.models.dir_a_soma import theta_to_flow_aligned
 from src.models.rotscale_coarse_matcher import analytic_weighted_procrustes_2d
 from src.utils.ema import ModelEMA
+from src.utils.paper_vis import save_boundary_curves, save_qualitative_strip
 from src.utils.path import get_cwd
 from src.utils.restart import save_checkpoint, restart_from_checkpoint
 
@@ -135,6 +136,7 @@ def main(cfg):
         max_trans_px=float(cfg.smoke.max_trans_px),
         scale_min=float(cfg.smoke.scale_min),
         scale_max=float(cfg.smoke.scale_max),
+        border_mode="reflect",
     )
     loader = DataLoader(dataset, batch_size=int(cfg.smoke.batch_size), shuffle=True, num_workers=0)
 
@@ -252,6 +254,22 @@ def main(cfg):
         with torch.no_grad():
             eval_out = model(sar, opt)
             assert torch.isfinite(eval_out["flow_final"]).all()
+            vis_stem = os.path.join(output_dir, "vis", "smoke_strip")
+            save_qualitative_strip(opt[0], sar[0], eval_out["flow_final"][0], gt_flow[0], 1.23, vis_stem)
+            curve_stem = os.path.join(output_dir, "vis", "smoke_curves")
+            save_boundary_curves(
+                [
+                    {"tag": "table1_sen12", "whole_rmse": 0.9},
+                    {"tag": "rot_20", "whole_rmse": 1.1},
+                    {"tag": "rot_45", "whole_rmse": 2.4},
+                    {"tag": "rot_90", "whole_rmse": 12.0},
+                    {"tag": "scale_10", "whole_rmse": 1.8},
+                    {"tag": "scale_20", "whole_rmse": 2.9},
+                ],
+                curve_stem,
+            )
+            for p in (f"{vis_stem}.png", f"{vis_stem}.pdf", f"{curve_stem}.png", f"{curve_stem}.pdf"):
+                assert os.path.isfile(p), f"Missing generated paper figure: {p}"
 
     ckpt_path = os.path.join(output_dir, "smoke_backup.pth")
     save_checkpoint(

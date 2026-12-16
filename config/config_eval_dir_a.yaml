@@ -16,6 +16,8 @@ model:
   coarse_reduce_dim: 512
   corr_dim: 256
   corr_temperature: 0.07
+  coarse_attn_layers: 2
+  use_res_head: false
 
 eval:
   image_size: 512

@@ -52,6 +52,8 @@ class DirAGLAM(nn.Module):
         use_rotscale_coarse=True,
         corr_dim=256,
         corr_temperature=0.1,
+        coarse_attn_layers=2,
+        use_res_head=False,
     ):
         super().__init__()
         self.use_rotscale_coarse = bool(use_rotscale_coarse)
@@ -66,6 +68,8 @@ class DirAGLAM(nn.Module):
                 in_channels=reduce_channels * 2,
                 corr_dim=corr_dim,
                 temperature=corr_temperature,
+                num_attn_layers=coarse_attn_layers,
+                use_res_head=use_res_head,
             )
             self.coarse_matcher.return_aux = True
         else:
@@ -168,6 +172,8 @@ class DirASOMA(nn.Module):
         coarse_reduce_dim=512,
         corr_dim=256,
         corr_temperature=0.1,
+        coarse_attn_layers=2,
+        use_res_head=False,
     ):
         super().__init__()
         self.freeze_bn = bool(freeze_bn)
@@ -181,6 +187,8 @@ class DirASOMA(nn.Module):
             use_rotscale_coarse=use_rotscale_coarse,
             corr_dim=corr_dim,
             corr_temperature=corr_temperature,
+            coarse_attn_layers=coarse_attn_layers,
+            use_res_head=use_res_head,
         )
 
     def train(self, mode=True):

@@ -18,10 +18,11 @@ from torch.utils.data import DataLoader
 
 from src.datasets.rotscale_so_dataset import RotScaleSODataset
 from src.models.arch_factory import model_factory
+from src.utils.paper_vis import save_boundary_curves, save_qualitative_strip
 from src.utils.path import get_cwd
 
 
-def _eval_one_suite(model, data_root, suite_cfg, image_size, batch_size, num_workers, seed, device):
+def _eval_one_suite(model, data_root, suite_cfg, image_size, batch_size, num_workers, seed, device, vis_dir=None, vis_count=0):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -42,6 +43,7 @@ def _eval_one_suite(model, data_root, suite_cfg, image_size, batch_size, num_wor
     whole_rmses = []
     valid_rmses = []
     valid_ratios = []
+    saved_vis = 0
     t0 = time.time()
 
     model.eval()
@@ -56,13 +58,18 @@ def _eval_one_suite(model, data_root, suite_cfg, image_size, batch_size, num_wor
             mask = (sar.sum(dim=1) > 1e-4)
 
             for i in range(sar.shape[0]):
-                whole_rmses.append(torch.sqrt(epe_sq[i].mean() + 1e-8).item())
+                sample_rmse = torch.sqrt(epe_sq[i].mean() + 1e-8).item()
+                whole_rmses.append(sample_rmse)
                 m = mask[i]
                 valid_ratios.append(m.float().mean().item())
                 if m.any():
                     valid_rmses.append(torch.sqrt(epe_sq[i][m].mean() + 1e-8).item())
                 else:
-                    valid_rmses.append(whole_rmses[-1])
+                    valid_rmses.append(sample_rmse)
+                if vis_dir is not None and saved_vis < int(vis_count):
+                    stem = os.path.join(vis_dir, f"{suite_cfg.tag}_sample{saved_vis}")
+                    save_qualitative_strip(opt[i], sar[i], pred_flow[i], gt_flow[i], sample_rmse, stem)
+                    saved_vis += 1
 
     elapsed = time.time() - t0
     w_arr = np.asarray(whole_rmses, dtype=np.float64)
@@ -106,6 +113,8 @@ def main(cfg):
     total_m = sum(p.numel() for p in model.parameters()) / 1e6
     print(f"Inference params: {total_m:.2f}M (teacher_attached={model.encoder.has_teacher})")
 
+    vis_dir = os.path.join(output_dir, "vis")
+    vis_count = int(cfg.eval.get("vis_count", 2))
     all_results = []
     for suite in cfg.eval.suites:
         all_results.append(
@@ -113,6 +122,7 @@ def main(cfg):
                 model, cfg.paths.data_root, suite,
                 int(cfg.eval.image_size), int(cfg.eval.batch_size),
                 int(cfg.eval.num_workers), int(cfg.eval.seed), device,
+                vis_dir=vis_dir, vis_count=vis_count,
             )
         )
     if not cfg.eval.skip_sweeps:
@@ -122,13 +132,20 @@ def main(cfg):
                     model, cfg.paths.data_root, suite,
                     int(cfg.eval.image_size), int(cfg.eval.batch_size),
                     int(cfg.eval.num_workers), int(cfg.eval.seed), device,
+                    vis_dir=vis_dir, vis_count=vis_count,
                 )
             )
 
     summary_path = os.path.join(output_dir, "eval_dir_a_summary.json")
     with open(summary_path, "w", encoding="utf-8") as f:
         json.dump(all_results, f, indent=2)
-    print(f"Saved summary to {summary_path}")
+    if any(r["tag"] in ("rot_20", "rot_45", "scale_10", "scale_20") for r in all_results):
+        save_boundary_curves(
+            all_results,
+            os.path.join(output_dir, "boundary_curves"),
+            model_label=f"Dir-A ({total_m:.1f}M, Zero-DINOv2)",
+        )
+    print(f"Saved summary & minimal paper figures to {output_dir}")
 
 
 if __name__ == "__main__":

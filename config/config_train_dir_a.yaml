@@ -17,10 +17,16 @@ data:
   batch_size: 1                                    # per-GPU batch size
   grad_accum: 4                                    # 等效 global_bs = batch_size * world_size * grad_accum
   num_workers: 2
-  max_rot_deg: 20.0                                # 可按课程递增：20 -> 45 -> 90
+  max_rot_deg: 45.0                                # 50% 极限旋转+缩放 / 50% 常规 ±20° 混合训练
   max_trans_px: 50.0
-  scale_min: 1.0                                   # 破尺度盲区时设为 [0.8, 1.2]
-  scale_max: 1.0
+  scale_min: 0.8                                   # 破尺度盲区时设为 [0.8, 1.2]
+  scale_max: 1.2
+  train_border_mode: "reflect"                     # 训练期用 BORDER_REFLECT_101 堵死黑边角度捷径
+  easy_mix_prob: 0.5                               # 50% 采样常规 ±20°, s=1.0 保住小角度亚像素精度
+  easy_max_rot_deg: 20.0
+  easy_max_trans_px: 50.0
+  easy_scale_min: 1.0
+  easy_scale_max: 1.0
   val_max_rot_deg: 20.0
   val_max_trans_px: 50.0
   val_scale_min: 1.0
@@ -37,6 +43,8 @@ model:
   coarse_reduce_dim: 512
   corr_dim: 256
   corr_temperature: 0.07
+  coarse_attn_layers: 2                            # 轻量 2 层 Self+Cross Attention 增强跨模态 4D 相关性
+  use_res_head: false                              # 关闭 CNN 残差头捷径，粗变换 100% 由 Procrustes 求解
 
 loss:
   warp_weight: 1.0
@@ -48,10 +56,13 @@ loss:
   coarse_theta_weight: 5.0                         # 显式仿射参数 Smooth-L1 监督权重
   coarse_corr_weight: 2.0                          # Dual-Softmax 4D 全局相关性逐点 NLL 监督权重
   distill_l2_weight: 0.1
+  stage2_theta_scale: 0.4                          # Stage 2 解冻后降低辅助损失占比，聚焦亚像素 warp 精修
+  stage2_corr_scale: 0.25
+  stage2_distill_scale: 0.3
 
 optim:
   epochs: 30
-  freeze_anchor_epochs: 2                          # Stage 1 (Ep.0-1): 冻结 Ep.9 骨干与精修头，专训 Student + CoarseMatcher
+  freeze_anchor_epochs: 3                          # Stage 1 (Ep.0-2): 冻结 Ep.9 骨干与精修头，专训 Student + CoarseMatcher
   new_lr_stage1: 5.0e-4                            # Stage 1 新模块高学习率快速对齐
   lr: 5.0e-5                                       # Stage 2 新模块 (vfm_student + coarse_matcher) 学习率
   warm_matcher_lr: 1.0e-5                          # Stage 2 Ep.9 精修头与降维层学习率

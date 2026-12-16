@@ -30,4 +30,6 @@ def model_factory(model_cfg):
         coarse_reduce_dim=int(model_cfg.get("coarse_reduce_dim", 512)),
         corr_dim=int(model_cfg.get("corr_dim", 256)),
         corr_temperature=float(model_cfg.get("corr_temperature", 0.1)),
+        coarse_attn_layers=int(model_cfg.get("coarse_attn_layers", 2)),
+        use_res_head=bool(model_cfg.get("use_res_head", False)),
     )

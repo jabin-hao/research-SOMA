@@ -236,6 +236,12 @@ def main(cfg):
         max_trans_px=float(cfg.data.max_trans_px),
         scale_min=float(cfg.data.scale_min),
         scale_max=float(cfg.data.scale_max),
+        border_mode=str(cfg.data.get("train_border_mode", "reflect")),
+        easy_mix_prob=float(cfg.data.get("easy_mix_prob", 0.5)),
+        easy_max_rot_deg=float(cfg.data.get("easy_max_rot_deg", 20.0)),
+        easy_max_trans_px=float(cfg.data.get("easy_max_trans_px", 50.0)),
+        easy_scale_min=float(cfg.data.get("easy_scale_min", 1.0)),
+        easy_scale_max=float(cfg.data.get("easy_scale_max", 1.0)),
     )
     val_set = RotScaleSODataset(
         root=cfg.paths.data_root,
@@ -247,6 +253,8 @@ def main(cfg):
         max_trans_px=float(cfg.data.val_max_trans_px),
         scale_min=float(cfg.data.val_scale_min),
         scale_max=float(cfg.data.val_scale_max),
+        border_mode="constant",
+        easy_mix_prob=0.0,
     )
 
     train_sampler = DistributedSampler(train_set, num_replicas=world_size, rank=rank, shuffle=True) if world_size > 1 else None
@@ -270,12 +278,19 @@ def main(cfg):
     stage1_targets = {"new": new_lr_stage1, "warm_matcher": 0.0, "warm_encoder": 0.0}
     transition_epoch = freeze_anchor_epochs if use_stage1 else 0
 
+    stage2_aux_scales = {
+        "theta": float(cfg.loss.get("stage2_theta_scale", 0.4)),
+        "corr": float(cfg.loss.get("stage2_corr_scale", 0.25)),
+        "distill": float(cfg.loss.get("stage2_distill_scale", 0.3)),
+    }
+
     for epoch in range(start_epoch, int(cfg.optim.epochs)):
         if train_sampler is not None:
             train_sampler.set_epoch(epoch)
 
         freeze_now = use_stage1 and (epoch < freeze_anchor_epochs)
         is_stage2_transition = (epoch == transition_epoch)
+        aux_scales = None if freeze_now else stage2_aux_scales
         if is_main:
             mode_tag = "STAGE1(freeze anchor, coarse+distill only)" if freeze_now else "STAGE2(joint fine-tune)"
             print(f"=== Epoch {epoch} | {mode_tag} ===", flush=True)
@@ -296,7 +311,9 @@ def main(cfg):
 
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
                 out = model(sar, opt, return_distill=cfg.model.use_teacher_distill, coarse_only=freeze_now)
-            loss, metrics = criterion(out, gt_flow, theta_gt=theta_gt, coarse_only=freeze_now)
+            loss, metrics = criterion(
+                out, gt_flow, theta_gt=theta_gt, coarse_only=freeze_now, aux_scales=aux_scales
+            )
 
             if not torch.isfinite(loss):
                 optimizer.zero_grad(set_to_none=True)

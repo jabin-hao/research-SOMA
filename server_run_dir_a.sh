@@ -13,7 +13,8 @@ WORK="${BASE}/soma_work"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONDA_BIN="${BASE}/conda_envs/soma/bin"
 
-EXP_NAME="${EXP_NAME:-dir_a_full}"
+EXP_NAME="${EXP_NAME:-dir_a_v2}"
+MODEL_NAME="${MODEL_NAME:-dir_a_full}"
 DATA_ROOT="${DATA_ROOT:-${WORK}/sodata}"
 DINO_DIR="${DINO_DIR:-${WORK}/facebookresearch_dinov2_main}"
 ANCHOR_CKPT="${ANCHOR_CKPT:-${WORK}/best_epoch38_rmse0.9030.pth}"
@@ -79,7 +80,7 @@ cd "${REPO_DIR}"
   --nproc_per_node=2 \
   run_train_dir_a.py \
   hydra.run.dir="${OUT_DIR}" \
-  model.name="${EXP_NAME}" \
+  model.name="${MODEL_NAME}" \
   paths.data_root="${DATA_ROOT}" \
   paths.dino_dir="${DINO_DIR}" \
   paths.anchor_ckpt="${ANCHOR_CKPT}" \
@@ -103,7 +104,7 @@ if [ -f "${BEST_CKPT}" ]; then
   echo "[Eval] Running full WHOLE + rot/scale sweeps on ${BEST_CKPT}..."
   CUDA_VISIBLE_DEVICES=0 "${CONDA_BIN}/python" -u run_eval_dir_a.py \
     hydra.run.dir="${OUT_DIR}/eval" \
-    model.name="${EXP_NAME}" \
+    model.name="${MODEL_NAME}" \
     paths.data_root="${DATA_ROOT}" \
     paths.checkpoint="${BEST_CKPT}" \
     eval.batch_size=4 \

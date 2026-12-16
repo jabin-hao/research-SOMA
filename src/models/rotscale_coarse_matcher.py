@@ -73,14 +73,78 @@ def analytic_weighted_procrustes_2d(src_pts, dst_pts, weights, scale_min=0.5, sc
     return torch.stack([row0, row1], dim=1)  # [B, 2, 3]
 
 
-class RotScaleCoarseMatcher(nn.Module):
-    """Explicit rotation/scale decoupled global coarse matcher using Dual-Softmax + 2D Procrustes."""
+class CoarseCrossAttnBlock(nn.Module):
+    """Lightweight rotation/scale-equivariant Self+Cross Attention + FFN over coarse tokens."""
 
-    def __init__(self, in_channels=1024, corr_dim=256, temperature=0.1, scale_min=0.5, scale_max=2.0):
+    def __init__(self, dim=256, num_heads=8, mlp_ratio=2.0):
+        super().__init__()
+        self.num_heads = int(num_heads)
+        self.head_dim = dim // self.num_heads
+
+        self.norm_self = nn.LayerNorm(dim)
+        self.self_qkv = nn.Linear(dim, dim * 3, bias=False)
+        self.self_proj = nn.Linear(dim, dim, bias=False)
+
+        self.norm_cross_q = nn.LayerNorm(dim)
+        self.norm_cross_kv = nn.LayerNorm(dim)
+        self.cross_q = nn.Linear(dim, dim, bias=False)
+        self.cross_kv = nn.Linear(dim, dim * 2, bias=False)
+        self.cross_proj = nn.Linear(dim, dim, bias=False)
+
+        hidden_dim = int(dim * mlp_ratio)
+        self.norm_ffn = nn.LayerNorm(dim)
+        self.ffn = nn.Sequential(
+            nn.Linear(dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, dim),
+        )
+
+    def _mh_self_attn(self, x):
+        b, n, c = x.shape
+        qkv = self.self_qkv(self.norm_self(x)).view(b, n, 3, self.num_heads, self.head_dim)
+        q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+        out = F.scaled_dot_product_attention(q, k, v)
+        out = out.transpose(1, 2).reshape(b, n, c)
+        return x + self.self_proj(out)
+
+    def _mh_cross_attn(self, q_tokens, kv_tokens):
+        b, nq, c = q_tokens.shape
+        nkv = kv_tokens.shape[1]
+        q = self.cross_q(self.norm_cross_q(q_tokens)).view(b, nq, self.num_heads, self.head_dim).transpose(1, 2)
+        kv = self.cross_kv(self.norm_cross_kv(kv_tokens)).view(b, nkv, 2, self.num_heads, self.head_dim)
+        k, v = kv.permute(2, 0, 3, 1, 4).unbind(0)
+        out = F.scaled_dot_product_attention(q, k, v)
+        out = out.transpose(1, 2).reshape(b, nq, c)
+        return q_tokens + self.cross_proj(out)
+
+    def forward(self, t1, t2):
+        t1 = self._mh_self_attn(t1)
+        t2 = self._mh_self_attn(t2)
+        t1_c = self._mh_cross_attn(t1, t2)
+        t2_c = self._mh_cross_attn(t2, t1)
+        t1 = t1_c + self.ffn(self.norm_ffn(t1_c))
+        t2 = t2_c + self.ffn(self.norm_ffn(t2_c))
+        return t1, t2
+
+
+class RotScaleCoarseMatcher(nn.Module):
+    """Explicit rotation/scale decoupled global coarse matcher using Self/Cross Attn + Dual-Softmax + 2D Procrustes."""
+
+    def __init__(
+        self,
+        in_channels=1024,
+        corr_dim=256,
+        temperature=0.1,
+        scale_min=0.5,
+        scale_max=2.0,
+        num_attn_layers=2,
+        use_res_head=False,
+    ):
         super().__init__()
         self.temperature = float(temperature)
         self.scale_min = float(scale_min)
         self.scale_max = float(scale_max)
+        self.use_res_head = bool(use_res_head)
 
         self.proj_1 = nn.Sequential(
             nn.Conv2d(in_channels, corr_dim, kernel_size=1, bias=False),
@@ -95,18 +159,23 @@ class RotScaleCoarseMatcher(nn.Module):
             nn.Conv2d(corr_dim, corr_dim, kernel_size=3, padding=1),
         )
 
-        # Zero-initialized residual head refines small shear/anisotropy after Procrustes warp
-        self.res_head = nn.Sequential(
-            nn.Conv2d(corr_dim * 2, 128, kernel_size=3, padding=1),
-            nn.GELU(),
-            nn.Conv2d(128, 64, kernel_size=3, padding=1),
-            nn.GELU(),
-            nn.AdaptiveAvgPool2d(1),
-            nn.Flatten(),
-            nn.Linear(64, 6),
+        self.attn_blocks = nn.ModuleList(
+            [CoarseCrossAttnBlock(corr_dim, num_heads=8, mlp_ratio=2.0) for _ in range(int(num_attn_layers))]
         )
-        nn.init.zeros_(self.res_head[-1].weight)
-        nn.init.zeros_(self.res_head[-1].bias)
+
+        self.res_head = None
+        if self.use_res_head:
+            self.res_head = nn.Sequential(
+                nn.Conv2d(corr_dim * 2, 128, kernel_size=3, padding=1),
+                nn.GELU(),
+                nn.Conv2d(128, 64, kernel_size=3, padding=1),
+                nn.GELU(),
+                nn.AdaptiveAvgPool2d(1),
+                nn.Flatten(),
+                nn.Linear(64, 6),
+            )
+            nn.init.zeros_(self.res_head[-1].weight)
+            nn.init.zeros_(self.res_head[-1].bias)
         self.return_aux = False
 
     @staticmethod
@@ -122,11 +191,16 @@ class RotScaleCoarseMatcher(nn.Module):
         b, _, h1, w1 = feat1.shape
         _, _, h2, w2 = feat2.shape
 
-        q1 = F.normalize(self.proj_1(feat1).float(), dim=1)  # [B, D, H1, W1]
-        k2 = F.normalize(self.proj_2(feat2).float(), dim=1)  # [B, D, H2, W2]
+        f1 = self.proj_1(feat1).float()  # [B, D, H1, W1]
+        f2 = self.proj_2(feat2).float()  # [B, D, H2, W2]
 
-        q1_flat = q1.flatten(2).transpose(1, 2)  # [B, N1, D]
-        k2_flat = k2.flatten(2)                  # [B, D, N2]
+        t1 = f1.flatten(2).transpose(1, 2)  # [B, N1, D]
+        t2 = f2.flatten(2).transpose(1, 2)  # [B, N2, D]
+        for block in self.attn_blocks:
+            t1, t2 = block(t1, t2)
+
+        q1_flat = F.normalize(t1, dim=-1)                  # [B, N1, D]
+        k2_flat = F.normalize(t2, dim=-1).transpose(1, 2)  # [B, D, N2]
 
         sim = torch.bmm(q1_flat, k2_flat) / max(self.temperature, 1e-4)  # [B, N1, N2]
         # Dual-Softmax: enforce reciprocal uniqueness between SAR and Optical patches
@@ -147,14 +221,17 @@ class RotScaleCoarseMatcher(nn.Module):
             scale_max=self.scale_max,
         )
 
-        # Pre-align k2 to q1 via theta_sim, then predict zero-centered small affine residual
-        grid = F.affine_grid(theta_sim, size=(b, k2.size(1), h1, w1), align_corners=False)
-        warped_k2 = F.grid_sample(k2, grid, align_corners=False)
-
-        delta_res = self.res_head(torch.cat([q1, warped_k2], dim=1)).view(b, 2, 3)
-        eye = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], device=feat1.device, dtype=torch.float32)
-        theta_res = eye.unsqueeze(0).expand(b, -1, -1) + 0.1 * delta_res
-        theta_final = compose_theta(theta_sim, theta_res)
+        if self.res_head is not None:
+            q1_map = q1_flat.transpose(1, 2).view(b, -1, h1, w1)
+            k2_map = F.normalize(t2, dim=-1).transpose(1, 2).view(b, -1, h2, w2)
+            grid = F.affine_grid(theta_sim, size=(b, k2_map.size(1), h1, w1), align_corners=False)
+            warped_k2 = F.grid_sample(k2_map, grid, align_corners=False)
+            delta_res = self.res_head(torch.cat([q1_map, warped_k2], dim=1)).view(b, 2, 3)
+            eye = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], device=feat1.device, dtype=torch.float32)
+            theta_res = eye.unsqueeze(0).expand(b, -1, -1) + 0.1 * delta_res
+            theta_final = compose_theta(theta_sim, theta_res)
+        else:
+            theta_final = theta_sim
 
         if self.return_aux:
             corr_aux = {"sim": sim, "h1": h1, "w1": w1, "h2": h2, "w2": w2} if self.training else None
